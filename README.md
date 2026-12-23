@@ -26,6 +26,10 @@ El experimento anterior de guitarra queda disponible en [train_guitarset.ipynb](
 
 ## Entrenar en Kaggle
 
+Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggle/piloto_cinco_pistas.ipynb). Usa 20 piezas, 40 voces y una época. Evalúa solo en validación y reserva la prueba para la corrida definitiva. El [informe de revisión](docs/Revision_entrenamiento.md) detalla las pruebas locales y los cambios en las etiquetas y las particiones. Generá cachés nuevas y usá estados de entrenamiento del formato 3 para reanudar.
+
+### Entrenamiento completo
+
 1. Adjuntar [Slakh2100](https://www.kaggle.com/datasets/alonhaviv/slakh2100) como **Add Input** y abrir [train_five_stems.ipynb](kaggle/train_five_stems.ipynb). El notebook busca `/kaggle/input/datasets/alonhaviv/slakh2100/slakh2100_flac_redux`, con alternativa para el montaje corto. GuitarSet es opcional para el benchmark externo.
 2. `AUTO_DOWNLOAD_VOCADITO = True` descarga Vocadito v3 (58 MB) desde Zenodo, verifica MD5 y lo extrae. Si ya está adjuntado, indicar `VOCADITO_ROOT`. Ajustar `MAX_SLAKH_TRACKS` y `MIX_SECONDS` según el tiempo disponible; `0` en el primer parámetro procesa todos los temas.
 3. Ejecutar el notebook con GPU e Internet para obtener los pesos de Demucs. La preparación escribe características en `/kaggle/working/mixed_cache/`. Si se interrumpe, adjuntar la salida anterior y fijar `PREVIOUS_OUTPUT` para reutilizar NPZ completos. El entrenamiento guarda `shared_gated.pt` y `shared_plain.pt` en `/kaggle/working/runs_five/` y batería en `/kaggle/working/runs_five/drums/`.
