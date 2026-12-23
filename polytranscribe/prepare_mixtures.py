@@ -22,10 +22,11 @@ from .features import FEATURE_VERSION
 from .prepare_five import (VOCAL_SPLIT, cache_example, slakh_splits, vocadito_notes,
                            vocal_files, vocal_split)
 from .separate import MODEL, separate_waveform
+from .slakh import source_dir, track_dirs
 from .stems import TARGET_STEMS, config_for_stem
 
 
-MIX_SCHEMA = 2
+MIX_SCHEMA = 3
 VOCAL_GAIN = 0.8
 ACCOMPANIMENT_GAIN = 0.45
 
@@ -71,15 +72,17 @@ def estimated_audio(source: torch.Tensor, source_rate: int, target_rate: int) ->
 
 def instrumental_events(track: Path, metadata: dict, stem: str) -> list[tuple[float, float, int]]:
     notes = []
+    midi_dir = source_dir(track, metadata.get("midi_dir", "MIDI"))
+    audio_dir = source_dir(track, metadata.get("audio_dir", "stems"))
     for source_id, item in metadata["stems"].items():
         selected = (item.get("is_drum", False) if stem == "drums"
                     else str(item.get("inst_class", "")).lower() == stem)
         if selected:
-            midi_path = track / metadata.get("midi_dir", "MIDI") / f"{source_id}.mid"
+            midi_path = midi_dir / f"{source_id}.mid"
             if midi_path.is_file():
                 notes.extend(midi_events(midi_path))
             elif (item.get("audio_rendered") or item.get("midi_saved") or
-                  any((track / metadata.get("audio_dir", "stems") / f"{source_id}{suffix}").is_file()
+                  any((audio_dir / f"{source_id}{suffix}").is_file()
                       for suffix in (".flac", ".wav"))):
                 raise FileNotFoundError(f"Missing MIDI for {stem}: {midi_path}")
     return sorted(notes) if stem == "drums" else merge_same_pitch_overlaps(notes)
@@ -177,11 +180,11 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
     temporary_spec = output / "mix_spec.partial.json"
     temporary_spec.write_text(json.dumps(spec, indent=2), encoding="utf-8")
     temporary_spec.replace(spec_path)
-    tracks = [path.parent for path in slakh_root.rglob("metadata.yaml")
-              if "omitted" not in path.parts]
+    tracks = track_dirs(slakh_root)
     if not tracks:
         raise FileNotFoundError(f"No Slakh metadata.yaml found under {slakh_root}")
     splits = slakh_splits(tracks, max_tracks)
+    print(f"Selected {len(splits)} Slakh tracks from {len(tracks)} candidates", flush=True)
     grouped = {split: sorted(track for track, label in splits.items() if label == split)
                for split in ("train", "val", "test")}
     audios = vocal_files(vocadito_root)
@@ -225,25 +228,23 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
         pending = [stem for stem in targets if not reuse_cache(targets[stem], previous[stem])]
         start_frame, frames, rate = excerpt_bounds(mix_path, seconds, name)
         start, duration = start_frame / rate, frames / rate
+        references = {stem: clip_events(instrumental_events(track, metadata, stem), start,
+                                        duration, drums=stem == "drums") for stem in targets}
         if pending:
             excerpt, _, _ = read_excerpt(mix_path, seconds, name)
             model = get_separator()
             estimates = separate_waveform(model, excerpt, rate, device)
             for stem in pending:
-                events = clip_events(instrumental_events(track, metadata, stem), start, duration,
-                                     drums=stem == "drums")
                 audio = estimated_audio(estimates[stem], model.samplerate,
                                         config_for_stem(stem).sample_rate)
                 manifests[stem]["out_of_range_notes"] += atomic_cache(
-                    audio, events, stem, targets[stem], device)
+                    audio, references[stem], stem, targets[stem], device)
         for stem, path in targets.items():
             if stem not in pending:
-                original = clip_events(instrumental_events(track, metadata, stem), start, duration,
-                                       drums=stem == "drums")
                 with np.load(path) as archive:
                     kept = len(archive["events"])
                 if stem != "drums":
-                    manifests[stem]["out_of_range_notes"] += max(0, len(original) - kept)
+                    manifests[stem]["out_of_range_notes"] += max(0, len(references[stem]) - kept)
             manifests[stem]["counts"][split] += 1
             manifests[stem]["file_splits"][name] = split
         if number % 10 == 0:

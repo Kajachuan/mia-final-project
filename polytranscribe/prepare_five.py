@@ -16,6 +16,7 @@ import yaml
 from .data import frame_targets
 from .eval_slakh import audio_file, merge_same_pitch_overlaps, midi_events
 from .features import FEATURE_VERSION, drum_features, pitch_features
+from .slakh import source_dir, track_dirs
 from .stems import DRUM_MIDI, config_for_stem, drum_class
 
 
@@ -141,8 +142,7 @@ def slakh_splits(tracks: list[Path], max_tracks: int) -> dict[Path, str]:
 
 def prepare_slakh(root: Path, output: Path, max_tracks: int,
                   device: torch.device) -> dict[str, dict]:
-    tracks = [path.parent for path in root.rglob("metadata.yaml")
-              if "omitted" not in path.parts]
+    tracks = track_dirs(root)
     if not tracks:
         raise FileNotFoundError(f"No Slakh metadata.yaml found under {root}")
     splits = slakh_splits(tracks, max_tracks)
@@ -160,10 +160,10 @@ def prepare_slakh(root: Path, output: Path, max_tracks: int,
                     continue
                 # BabySlakh can mark these flags false despite shipping both files.
                 try:
-                    audio_path = audio_file(track / metadata.get("audio_dir", "stems") / stem_id)
+                    audio_path = audio_file(source_dir(track, metadata.get("audio_dir", "stems")) / stem_id)
                 except FileNotFoundError:
                     continue
-                midi_path = track / metadata.get("midi_dir", "MIDI") / f"{stem_id}.mid"
+                midi_path = source_dir(track, metadata.get("midi_dir", "MIDI")) / f"{stem_id}.mid"
                 if not midi_path.is_file():
                     continue
                 sources.append(audio_path)

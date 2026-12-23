@@ -18,6 +18,7 @@ from .features import FEATURE_VERSION
 from .infer import midi_events, transcribe_stem
 from .metrics import frame_scores, frame_scores_by_polyphony, note_scores
 from .separate import MODEL, separate
+from .slakh import source_dir, track_dirs
 
 
 def merge_same_pitch_overlaps(events: list[tuple[float, float, int]]) -> list[tuple[float, float, int]]:
@@ -50,10 +51,10 @@ def guitar_sources(track: Path) -> list[tuple[Path, Path]]:
             continue
         # Trust the files: BabySlakh's rendered/saved flags can be stale.
         try:
-            audio = audio_file(track / metadata.get("audio_dir", "stems") / stem_id)
+            audio = audio_file(source_dir(track, metadata.get("audio_dir", "stems")) / stem_id)
         except FileNotFoundError:
             continue
-        midi = track / metadata.get("midi_dir", "MIDI") / f"{stem_id}.mid"
+        midi = source_dir(track, metadata.get("midi_dir", "MIDI")) / f"{stem_id}.mid"
         if not midi.is_file():
             continue
         sources.append((audio, midi))
@@ -165,9 +166,8 @@ def evaluate(data_root: Path, checkpoint: Path, output: Path, split: str,
         raise ValueError("Checkpoint feature version is incompatible")
     cfg = Config(**(saved["configs"]["guitar"] if saved.get("stem") == "shared"
                     else saved["config"]))
-    tracks = sorted(path.parent for path in data_root.rglob("metadata.yaml")
-                    if "omitted" not in path.parts and
-                    (split == "any" or split in path.relative_to(data_root).parts))
+    tracks = sorted(track for track in track_dirs(data_root)
+                    if split == "any" or split in track.relative_to(data_root).parts)
     if max_tracks:
         tracks = tracks[:max_tracks]
     if not tracks:

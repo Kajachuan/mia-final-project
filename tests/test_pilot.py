@@ -12,10 +12,32 @@ from polytranscribe import train
 from polytranscribe.config import Config
 from polytranscribe.data import frame_targets
 from polytranscribe.features import FEATURE_VERSION
+from polytranscribe.infer import write_midi
+from polytranscribe.slakh import source_dir, track_dirs
 from polytranscribe.metrics import decode_notes
 from polytranscribe.prepare_five import slakh_splits, vocal_split, vocal_files
 from polytranscribe.prepare_mixtures import clip_events, reuse_cache, instrumental_events
 from polytranscribe.stems import config_for_stem
+
+
+def test_kaggle_slakh_metadata_and_track_selection(tmp_path, monkeypatch):
+    tracks = [tmp_path / split / name for split, name in
+              (("train", "Track00001"), ("validation", "Track01500"), ("test", "Track01876"))]
+    for folder in [*tracks, tmp_path / "omitted" / "Track00002"]:
+        (folder / "MIDI").mkdir(parents=True)
+        (folder / "metadata.yaml").touch()
+    track = tracks[-1]
+    write_midi([(0.0, 0.5, 60)], track / "MIDI" / "S02.mid")
+    meta = {"midi_dir": "Track01876/MIDI", "audio_dir": "Track01876/stems",
+            "stems": {"S02": {"inst_class": "Guitar", "midi_saved": True}}}
+    assert instrumental_events(track, meta, "guitar") == [(0.0, 0.5, 60)]
+    assert source_dir(track, meta["audio_dir"]) == track / "stems"
+    assert source_dir(track, "MIDI") == track / "MIDI"
+    assert source_dir(track, "Track01876\\MIDI") == track / "MIDI"
+    def no_recursive_scan(*args):
+        pytest.fail("Official split selection should not walk MIDI and stems")
+    monkeypatch.setattr(type(tmp_path), "rglob", no_recursive_scan)
+    assert set(track_dirs(tmp_path)) == set(tracks)
 
 
 def test_vocal_splits_and_singer_check(tmp_path):
