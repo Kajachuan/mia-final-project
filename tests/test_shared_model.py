@@ -75,6 +75,13 @@ def test_shared_training_resume_and_pipeline_checkpoint_selection(tmp_path, monk
     train_shared.main()
     full_weights = torch.load(uninterrupted / "shared_gated.pt", weights_only=False)["model"]
     assert all(torch.allclose(saved["model"][name], full_weights[name]) for name in full_weights)
+    carry = tmp_path / "carry"
+    pilot = base.copy()
+    pilot[pilot.index(str(output))] = str(carry)
+    monkeypatch.setattr(sys, "argv", pilot + ["--resume", str(resume), "--validation-only"])
+    train_shared.main()
+    assert (carry / "shared_gated_last.pt").is_file()
+    assert json.loads((carry / "shared_gated.json").read_text())["test"] is None
     drums = output / "drums"
     drums.mkdir()
     torch.save({"stem": "drums", "task": "drums"}, drums / "advanced.pt")

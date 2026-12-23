@@ -71,6 +71,8 @@ def frame_targets(events: list[tuple[float, float, int]], frames: int, cfg: Conf
             continue
         pitch = midi - cfg.midi_min
         notes[pitch, first:last] = 1
+        if start < 0:
+            continue  # Already active when the excerpt begins
         onset = min(frames - 1, max(0, round(start / cfg.frame_seconds)))
         onsets[pitch, max(0, onset - 1):min(frames, onset + 2)] = 1
     return notes, onsets

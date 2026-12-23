@@ -23,7 +23,7 @@ from .metrics import (decode_drums, decode_notes, frame_scores, frame_scores_by_
 from .model import build_transcriber, predict_in_chunks
 
 
-CHECKPOINT_FORMAT = 2
+CHECKPOINT_FORMAT = 3
 
 
 def manifest_identity(manifest: dict) -> str:
@@ -68,7 +68,19 @@ class WindowDataset(Dataset):
         def window(array):
             part = array[..., start:stop]
             return np.pad(part, [(0, 0)] * (part.ndim - 1) + [(0, self.cfg.window_frames - part.shape[-1])])
-        return torch.from_numpy(window(x)), torch.from_numpy(window(y)), torch.from_numpy(window(onset))
+        valid = torch.arange(self.cfg.window_frames) < x.shape[-1] - start
+        return (torch.from_numpy(window(x)), torch.from_numpy(window(y)),
+                torch.from_numpy(window(onset)), valid)
+
+
+def training_loss(note_prob, onset_logits, y, onset, valid, onset_loss, task):
+    """Normalize only over actual frames, including the short final window."""
+    weights = 1.0 + (9.0 if task == "drums" else 4.0) * y
+    loss = torch.nn.functional.binary_cross_entropy(
+        note_prob, y, weight=weights, reduction="none")
+    if task == "pitched":
+        loss = loss + 0.25 * onset_loss(onset_logits, onset)
+    return (loss * valid[:, None, :]).sum() / (valid.sum().clamp_min(1) * y.shape[1])
 
 
 def split_files(cache: Path, cfg: Config) -> dict[str, list[Path]]:
@@ -146,6 +158,7 @@ def summarize(outputs, threshold: float, cfg: Config, task: str = "pitched") -> 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, default=Path("data/guitarset/cache"))
+    parser.add_argument("--validation-only", action="store_true", help="Keep the test split sealed")
     parser.add_argument("--output", type=Path, default=Path("runs"))
     parser.add_argument("--variant", required=True,
                         choices=("baseline", "gated", "advanced_plain", "advanced_gated", "advanced"))
@@ -184,7 +197,7 @@ def main() -> None:
     dataset = WindowDataset(files["train"], cfg)
     model = build_transcriber(task, args.variant, cfg.pitches).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate)
-    onset_loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(10.0, device=device))
+    onset_loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(10.0, device=device), reduction="none")
     args.output.mkdir(parents=True, exist_ok=True)
     best = -1.0
     best_checkpoint = None
@@ -194,7 +207,7 @@ def main() -> None:
     status_path = args.output / f"{args.variant}_status.json"
     start_epoch, start_batch, epoch_loss_sum, epoch_loss_count = 1, 0, 0.0, 0
     if args.resume:
-        saved = torch.load(args.resume, map_location=device, weights_only=False)
+        saved = torch.load(args.resume, map_location="cpu", weights_only=False)
         if saved.get("checkpoint_format") != CHECKPOINT_FORMAT or saved.get("feature_version") != FEATURE_VERSION:
             raise ValueError("Resume checkpoint format or feature version is incompatible")
         legacy_without_identity = saved.get("cache_identity") is None and stem in ("guitar", "vocals")
@@ -244,6 +257,8 @@ def main() -> None:
                                encoding="utf-8")
 
     started = time.monotonic()
+    if start_epoch > cfg.epochs and best_checkpoint is not None:
+        save_progress(start_epoch, start_batch, epoch_loss_sum, epoch_loss_count)
     for epoch in range(start_epoch, cfg.epochs + 1):
         order_generator = torch.Generator().manual_seed(cfg.seed + epoch)
         order = torch.randperm(len(dataset), generator=order_generator).tolist()
@@ -252,19 +267,17 @@ def main() -> None:
         if first_batch > total_batches:
             raise ValueError("Resume batch exceeds the number of training batches")
         remaining_order = order[first_batch * cfg.batch_size:]
+        # Creating an iterator must not draw a worker seed from the dropout RNG.
         loader = DataLoader(Subset(dataset, remaining_order), batch_size=cfg.batch_size,
-                            shuffle=False, num_workers=0)
+                            shuffle=False, num_workers=0, generator=order_generator)
         model.train()
         loss_sum = epoch_loss_sum if epoch == start_epoch else 0.0
         loss_count = epoch_loss_count if epoch == start_epoch else 0
-        for batch, (x, y, onset) in enumerate(loader, start=first_batch):
+        for batch, (x, y, onset, valid) in enumerate(loader, start=first_batch):
             x, y, onset = x.to(device), y.to(device), onset.to(device)
             optimizer.zero_grad(set_to_none=True)
             note_prob, onset_logits = model(x)
-            weights = 1.0 + (9.0 if task == "drums" else 4.0) * y
-            loss = torch.nn.functional.binary_cross_entropy(note_prob, y, weight=weights)
-            if task == "pitched":
-                loss = loss + 0.25 * onset_loss(onset_logits, onset)
+            loss = training_loss(note_prob, onset_logits, y, onset, valid.to(device), onset_loss, task)
             loss.backward()
             if advanced:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -302,7 +315,8 @@ def main() -> None:
     model.load_state_dict(best_checkpoint["model"])
     threshold = best_checkpoint["threshold"]
     val = summarize(predictions(model, files["val"], device), threshold, cfg, task)
-    test = summarize(predictions(model, files["test"], device), threshold, cfg, task)
+    test = None if args.validation_only else summarize(
+        predictions(model, files["test"], device), threshold, cfg, task)
     result = {"variant": args.variant, "task": task, "stem": stem,
               "best_epoch": best_checkpoint["epoch"], "threshold": threshold,
               "validation": val, "test": test, "history": history,
@@ -314,8 +328,8 @@ def main() -> None:
         fixed_options = [(t, summarize(fixed_val_outputs, t, cfg, task)) for t in (0.25, 0.35, 0.45, 0.55, 0.65)]
         fixed_threshold, fixed_val = max(fixed_options, key=lambda pair: (pair[1]["note"]["f1"],
                                                                      pair[1]["frame"]["f1"]))
-        fixed_test = summarize(predictions(model, files["test"], device, fixed_gate=True),
-                               fixed_threshold, cfg, task)
+        fixed_test = None if args.validation_only else summarize(
+            predictions(model, files["test"], device, fixed_gate=True), fixed_threshold, cfg, task)
         prefix = "paper_gate" if args.variant == "baseline" else "advanced_paper_gate"
         fixed_result = {"variant": prefix, "best_epoch": best_checkpoint["epoch"],
                         "threshold": fixed_threshold, "validation": fixed_val, "test": fixed_test,

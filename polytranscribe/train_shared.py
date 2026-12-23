@@ -17,7 +17,7 @@ from .config import Config
 from .features import FEATURE_VERSION
 from .model import AdvancedPitchTranscriber, build_transcriber
 from .train import (CHECKPOINT_FORMAT, WindowDataset, atomic_torch_save,
-                    manifest_identity, predictions, split_files, summarize)
+                    manifest_identity, predictions, split_files, summarize, training_loss)
 
 
 STEMS = AdvancedPitchTranscriber.STEMS
@@ -90,6 +90,7 @@ def main() -> None:
     parser.add_argument("--checkpoint-every", type=int, default=25)
     parser.add_argument("--max-runtime-minutes", type=float, default=0)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--validation-only", action="store_true", help="Keep the test split sealed")
     args = parser.parse_args()
     if (args.epochs < 1 or args.batch_size < 1 or args.window_frames < 16
             or args.steps_per_stem < 1 or args.learning_rate <= 0
@@ -108,7 +109,7 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_transcriber("pitched", args.variant, configs["guitar"].pitches).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
-    onset_loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(10.0, device=device))
+    onset_loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(10.0, device=device), reduction="none")
     args.output.mkdir(parents=True, exist_ok=True)
     checkpoint = args.output / f"{args.variant}.pt"
     last_checkpoint = args.output / f"{args.variant}_last.pt"
@@ -116,7 +117,7 @@ def main() -> None:
     start_epoch, start_step, loss_sum, loss_count = 1, 0, 0.0, 0
     best, best_checkpoint, history = -1.0, None, []
     if args.resume:
-        saved = torch.load(args.resume, map_location=device, weights_only=False)
+        saved = torch.load(args.resume, map_location="cpu", weights_only=False)
         if (saved.get("checkpoint_format") != CHECKPOINT_FORMAT
                 or saved.get("feature_version") != FEATURE_VERSION
                 or saved.get("cache_identity") != cache_identity
@@ -156,6 +157,8 @@ def main() -> None:
                                encoding="utf-8")
 
     started = time.monotonic()
+    if start_epoch > args.epochs and best_checkpoint is not None:
+        save_progress(start_epoch, start_step, loss_sum, loss_count)
     for epoch in range(start_epoch, args.epochs + 1):
         schedule = list(training_schedule(datasets, args.steps_per_stem,
                                           args.batch_size, seed, epoch))
@@ -168,13 +171,11 @@ def main() -> None:
         for step in range(first_step, len(schedule)):
             stem, indices = schedule[step]
             examples = [datasets[stem][i] for i in indices]
-            x, y, onset = (torch.stack([example[part] for example in examples]).to(device)
-                           for part in range(3))
+            x, y, onset, valid = (torch.stack([example[part] for example in examples]).to(device)
+                                  for part in range(4))
             optimizer.zero_grad(set_to_none=True)
             note_prob, onset_logits = model(x, stem=stem)
-            loss = torch.nn.functional.binary_cross_entropy(
-                note_prob, y, weight=1.0 + 4.0 * y)
-            loss = loss + 0.25 * onset_loss(onset_logits, onset)
+            loss = training_loss(note_prob, onset_logits, y, onset, valid, onset_loss, "pitched")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -212,17 +213,19 @@ def main() -> None:
     model.load_state_dict(best_checkpoint["model"])
     model.eval()
     _, _, validation = evaluate(model, splits, configs, device)
-    scores = {}
-    for stem in STEMS:
-        outputs = predictions(model, splits[stem]["test"], device, stem=stem)
-        scores[stem] = summarize(outputs, best_checkpoint["thresholds"][stem], configs[stem])
+    scores = None
+    if not args.validation_only:
+        scores = {}
+        for stem in STEMS:
+            outputs = predictions(model, splits[stem]["test"], device, stem=stem)
+            scores[stem] = summarize(outputs, best_checkpoint["thresholds"][stem], configs[stem])
     report = {"variant": args.variant, "best_epoch": best_checkpoint["epoch"],
               "validation_macro_note_f1": best, "validation": validation,
               "test": scores, "history": history, "thresholds": best_checkpoint["thresholds"]}
     (args.output / f"{args.variant}.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps({"variant": args.variant,
-                      "test_note_f1": {stem: scores[stem]["note"]["f1"] for stem in STEMS}},
+                      "test_note_f1": {s: v["note"]["f1"] for s, v in scores.items()} if scores else None},
                      indent=2), flush=True)
     write_status("complete", args.epochs + 1, 0)
 

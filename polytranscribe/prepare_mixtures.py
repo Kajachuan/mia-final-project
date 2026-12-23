@@ -6,6 +6,7 @@ import json
 import math
 import shutil
 import time
+from zipfile import BadZipFile
 from collections import Counter
 from pathlib import Path
 
@@ -18,12 +19,13 @@ from demucs.pretrained import get_model
 
 from .eval_slakh import merge_same_pitch_overlaps, midi_events
 from .features import FEATURE_VERSION
-from .prepare_five import cache_example, slakh_splits, vocadito_notes
+from .prepare_five import (VOCAL_SPLIT, cache_example, slakh_splits, vocadito_notes,
+                           vocal_files, vocal_split)
 from .separate import MODEL, separate_waveform
 from .stems import TARGET_STEMS, config_for_stem
 
 
-MIX_SCHEMA = 1
+MIX_SCHEMA = 2
 VOCAL_GAIN = 0.8
 ACCOMPANIMENT_GAIN = 0.45
 
@@ -46,10 +48,12 @@ def read_excerpt(path: Path, seconds: float, key: str) -> tuple[np.ndarray, int,
 
 
 def clip_events(events: list[tuple[float, float, int]], start: float,
-                duration: float) -> list[tuple[float, float, int]]:
+                duration: float, *, drums: bool = False) -> list[tuple[float, float, int]]:
+    """Retain negative pitched starts until the frame labels have been built."""
     stop = start + duration
-    return [(max(0.0, first - start), min(duration, last - start), pitch)
-            for first, last, pitch in events if last > start and first < stop]
+    return [(first - start, min(duration, last - start), pitch)
+            for first, last, pitch in events
+            if last > start and first < stop and (not drums or first >= start)]
 
 
 def estimated_audio(source: torch.Tensor, source_rate: int, target_rate: int) -> torch.Tensor:
@@ -74,6 +78,10 @@ def instrumental_events(track: Path, metadata: dict, stem: str) -> list[tuple[fl
             midi_path = track / metadata.get("midi_dir", "MIDI") / f"{source_id}.mid"
             if midi_path.is_file():
                 notes.extend(midi_events(midi_path))
+            elif (item.get("audio_rendered") or item.get("midi_saved") or
+                  any((track / metadata.get("audio_dir", "stems") / f"{source_id}{suffix}").is_file()
+                      for suffix in (".flac", ".wav"))):
+                raise FileNotFoundError(f"Missing MIDI for {stem}: {midi_path}")
     return sorted(notes) if stem == "drums" else merge_same_pitch_overlaps(notes)
 
 
@@ -96,14 +104,18 @@ def reuse_cache(path: Path, previous: Path | None) -> bool:
             continue
         try:
             with np.load(candidate) as archive:
-                valid = all(name in archive for name in ("x", "y", "onset", "events"))
-                valid = valid and archive["x"].shape[-1] == archive["y"].shape[-1]
+                valid = {"x", "y", "onset", "events"}.issubset(archive.files)
+                if valid:
+                    x, y, onset, events = (archive[key] for key in ("x", "y", "onset", "events"))
+                    valid = (x.ndim == 3 and y.ndim == 2 and x.shape[-1] == y.shape[-1] > 0
+                             and onset.shape == y.shape and events.ndim == 2 and events.shape[1] == 3
+                             and all(np.isfinite(a).all() for a in (x, y, onset, events)))
             if valid:
                 if candidate != path:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(candidate, path)
                 return True
-        except (OSError, ValueError, EOFError):
+        except (OSError, ValueError, EOFError, BadZipFile):
             pass
     return False
 
@@ -113,7 +125,7 @@ def make_spec(slakh_root: Path, max_tracks: int, seconds: float) -> dict:
             "separator": MODEL, "slakh_root": str(slakh_root.resolve()),
             "max_slakh_tracks": max_tracks, "seconds": seconds,
             "vocal_gain": VOCAL_GAIN, "accompaniment_gain": ACCOMPANIMENT_GAIN,
-            "vocal_source": "Vocadito v3"}
+            "vocal_source": "Vocadito v3", "vocal_split": VOCAL_SPLIT, "shifts": 0}
 
 
 def compatible_spec(root: Path, spec: dict) -> bool:
@@ -172,10 +184,7 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
     splits = slakh_splits(tracks, max_tracks)
     grouped = {split: sorted(track for track, label in splits.items() if label == split)
                for split in ("train", "val", "test")}
-    audios = sorted(vocadito_root.rglob("vocadito_*.wav"),
-                    key=lambda path: int(path.stem.split("_")[1]))
-    if len(audios) != 40:
-        raise ValueError(f"Expected 40 Vocadito excerpts, found {len(audios)}")
+    audios = vocal_files(vocadito_root)
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     def get_separator():
@@ -221,14 +230,16 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
             model = get_separator()
             estimates = separate_waveform(model, excerpt, rate, device)
             for stem in pending:
-                events = clip_events(instrumental_events(track, metadata, stem), start, duration)
+                events = clip_events(instrumental_events(track, metadata, stem), start, duration,
+                                     drums=stem == "drums")
                 audio = estimated_audio(estimates[stem], model.samplerate,
                                         config_for_stem(stem).sample_rate)
                 manifests[stem]["out_of_range_notes"] += atomic_cache(
                     audio, events, stem, targets[stem], device)
         for stem, path in targets.items():
             if stem not in pending:
-                original = clip_events(instrumental_events(track, metadata, stem), start, duration)
+                original = clip_events(instrumental_events(track, metadata, stem), start, duration,
+                                       drums=stem == "drums")
                 with np.load(path) as archive:
                     kept = len(archive["events"])
                 if stem != "drums":
@@ -244,7 +255,7 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
     write_status("in_progress", "vocadito", 0, len(audios))
     for number, vocal_path in enumerate(audios, 1):
         index = int(vocal_path.stem.split("_")[1])
-        split = "train" if index <= 32 else "val" if index <= 36 else "test"
+        split = vocal_split(index)
         backing = grouped[split][(index - 1) % len(grouped[split])]
         mix_path = next((backing / f"mix{suffix}" for suffix in (".flac", ".wav")
                          if (backing / f"mix{suffix}").is_file()), None)
@@ -289,7 +300,7 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
                     "input_domain": "demucs_estimate_from_mix",
                     "separator": MODEL, "mix_seconds": seconds,
                     "source": json.dumps(spec, sort_keys=True),
-                    "split": ("Vocadito 1-32/33-36/37-40 with matching Slakh split accompaniment"
+                    "split": (VOCAL_SPLIT + " with matching Slakh split accompaniment"
                               if stem == "vocals" else "Slakh2100-redux official split")}
         target_manifest = output / stem / "manifest.json"
         temporary_manifest = target_manifest.with_name("manifest.partial.json")

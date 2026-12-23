@@ -54,13 +54,14 @@ def decode_notes(note_prob: np.ndarray, onset_prob: np.ndarray, cfg: Config,
                 active[start:end] = True
         edges = np.flatnonzero(np.diff(np.r_[False, active, False].astype(int))).reshape(-1, 2)
         for start, end in edges:
-            candidates = np.flatnonzero(onset_prob[pitch_index, start + 1:end] >= onset_threshold) + start + 1
-            # One local maximum per nearby onset region.
+            scores = onset_prob[pitch_index, start:end]
+            regions = np.diff(np.r_[False, scores >= onset_threshold, False].astype(int))
             splits = []
-            for index in candidates:
-                if index - start >= min_frames and end - index >= min_frames:
-                    if not splits or index - splits[-1] > 3:
-                        splits.append(int(index))
+            for a, b in np.flatnonzero(regions).reshape(-1, 2):
+                index = int(start + a + np.argmax(scores[a:b]))
+                previous = splits[-1] if splits else start
+                if index - previous >= min_frames and end - index >= min_frames:
+                    splits.append(index)
             boundaries = [int(start), *splits, int(end)]
             for left, right in zip(boundaries, boundaries[1:]):
                 if right - left >= min_frames:

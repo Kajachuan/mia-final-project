@@ -19,6 +19,36 @@ from .features import FEATURE_VERSION, drum_features, pitch_features
 from .stems import DRUM_MIDI, config_for_stem, drum_class
 
 
+VOCAL_SPLIT = "Vocadito v3 1-32/33-36/37-40 with 11 and 40 exchanged (singer-disjoint)"
+
+
+def vocal_split(index: int) -> str:
+    # Singer S9 recorded both 12 and 40. Track 11 is the only take of S8.
+    if not 1 <= index <= 40:
+        raise ValueError(f"Unexpected Vocadito ID: {index}")
+    if index == 11:
+        return "test"
+    if index == 40:
+        return "train"
+    return "train" if index <= 32 else "val" if index <= 36 else "test"
+
+
+def vocal_files(root: Path) -> list[Path]:
+    files = sorted(root.rglob("vocadito_*.wav"), key=lambda p: int(p.stem.split("_")[1]))
+    if [p.stem for p in files] != [f"vocadito_{i}" for i in range(1, 41)]:
+        raise ValueError("Expected each of Vocadito 1..40 exactly once")
+    metadata = next(root.rglob("vocadito_metadata.csv"), None)
+    if metadata:
+        with metadata.open(encoding="utf-8-sig", newline="") as stream:
+            singers = {int(r["track_id"]): r["singer_id"].strip() for r in csv.DictReader(stream)}
+        if set(singers) != set(range(1, 41)) or not all(singers.values()):
+            raise ValueError("Incomplete Vocadito singer metadata")
+        for singer in set(singers.values()):
+            if len({vocal_split(i) for i, s in singers.items() if s == singer}) != 1:
+                raise ValueError(f"Singer {singer} crosses splits")
+    return files
+
+
 def grouped_audio(paths: list[Path], sample_rate: int) -> torch.Tensor:
     signals = []
     for path in paths:
@@ -71,6 +101,8 @@ def cache_example(audio: torch.Tensor, events: list[tuple[float, float, int]],
         omitted = len(events) - len(supported)
         events = supported
         y, onset = frame_targets(events, x.shape[-1], cfg)
+        # The reference interval is clipped, but a carried note has no new attack.
+        events = [(max(0.0, start), end, pitch) for start, end, pitch in events]
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output, x=x, y=y, onset=onset,
                         events=np.asarray(events, dtype=np.float32).reshape(-1, 3))
@@ -92,9 +124,10 @@ def slakh_splits(tracks: list[Path], max_tracks: int) -> dict[Path, str]:
         official = {track: ("val" if split == "validation" else split)
                     for track, split in official.items()}
     if max_tracks and len(official) > max_tracks:
-        quotas = {"train": max(1, round(0.8 * max_tracks)),
-                  "val": max(1, round(0.1 * max_tracks)),
-                  "test": max(1, round(0.1 * max_tracks))}
+        if max_tracks < 3:
+            raise ValueError("Select at least three tracks for train, validation and test")
+        held_out = max(1, round(0.1 * max_tracks))
+        quotas = {"train": max_tracks - 2 * held_out, "val": held_out, "test": held_out}
         selected = {}
         for split in ("train", "val", "test"):
             group = sorted(track for track, label in official.items() if label == split)
@@ -165,15 +198,12 @@ def vocadito_notes(path: Path) -> list[tuple[float, float, int]]:
 
 
 def prepare_vocadito(root: Path, output: Path, device: torch.device) -> dict:
-    audios = sorted(root.rglob("vocadito_*.wav"),
-                    key=lambda path: int(path.stem.split("_")[1]))
-    if len(audios) != 40:
-        raise ValueError(f"Expected 40 Vocadito excerpts, found {len(audios)}")
+    audios = vocal_files(root)
     cfg = config_for_stem("vocals")
     manifest = {"counts": Counter(), "file_splits": {}, "out_of_range_notes": 0}
     for audio_path in audios:
         index = int(audio_path.stem.split("_")[1])
-        split = "train" if index <= 32 else "val" if index <= 36 else "test"
+        split = vocal_split(index)
         note_path = next(iter(root.rglob(f"{audio_path.stem}_notesA1.csv")), None)
         if note_path is None:
             raise FileNotFoundError(f"Missing A1 notes for {audio_path}")
@@ -209,7 +239,7 @@ def main() -> None:
                     "file_splits": manifest["file_splits"],
                     "out_of_range_notes": manifest["out_of_range_notes"],
                     "max_slakh_tracks": args.max_slakh_tracks if stem != "vocals" else None,
-                    "split": ("Vocadito track 1-32/33-36/37-40 (not singer-disjoint)" if stem == "vocals"
+                    "split": (VOCAL_SPLIT if stem == "vocals"
                               else "Slakh official split, or deterministic BabySlakh prototype split"),
                     "source": str(args.vocadito_root if stem == "vocals" else args.slakh_root)}
         (args.output / stem / "manifest.json").write_text(json.dumps(complete, indent=2), encoding="utf-8")

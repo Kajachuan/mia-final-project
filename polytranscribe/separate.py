@@ -26,7 +26,7 @@ def separate_waveform(model, waveform, sample_rate: int,
     std = reference.std().clamp_min(1e-8)
     with torch.no_grad():
         sources = apply_model(model, ((mix - mean) / std)[None], device=device,
-                              shifts=1, split=True, overlap=0.25)[0]
+                              shifts=0, split=True, overlap=0.25)[0]
     sources = sources * std + mean
     result = dict(zip(model.sources, sources, strict=True))
     if set(result) != set(STEMS):
@@ -51,7 +51,7 @@ def separate(audio: Path, output_dir: Path) -> dict[str, Path]:
     stems = {}
     for name, source in sources.items():
         path = stem_dir / f"{name}.wav"
-        sf.write(path, source.T.cpu().numpy(), model.samplerate, subtype="PCM_16")
+        sf.write(path, source.T.cpu().numpy(), model.samplerate, subtype="FLOAT")
         stems[name] = path
     return stems
 
