@@ -36,6 +36,16 @@ En los informes de los modelos compartidos, `validation.vocals.note` incluye los
 
 Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggle/piloto_cinco_pistas.ipynb). Usa 20 piezas, 40 voces y una época. Evalúa solo en validación y reserva la prueba para la corrida definitiva. El [informe de revisión](docs/Revision_entrenamiento.md) detalla las pruebas locales y los cambios en las etiquetas y las particiones. Generá cachés nuevas y usá estados de entrenamiento del formato 3 para reanudar.
 
+### Corrida de 500 canciones y 20 épocas
+
+Importá [entrenamiento_500x20.ipynb](kaggle/entrenamiento_500x20.ipynb) en un notebook privado con GPU e Internet. Adjuntá Slakh2100 y la [salida privada del entrenamiento anterior](https://www.kaggle.com/code/kajachuan/notebook2a75344114/output?scriptVersionId=387503303). Se reutilizan Vocadito, los pesos y la caché anteriores para el diagnóstico inicial. Los modelos nuevos se entrenan desde cero con una caché v5, bajo MIDI 16–88 y 400/50/50 temas de Slakh para entrenamiento, validación y prueba. Cada tema aporta hasta 20 s. Con dos GPU las variantes compartidas se ejecutan en paralelo, con una se ejecutan en serie. Cada una procesa 700 lotes por instrumento y época. La batería se entrena por separado. El conjunto de prueba queda reservado.
+
+El modelo de cada época se selecciona por F1 de notas de validación. Los umbrales llegan hasta 0,80. Al terminar se calibran los ataques, la duración mínima y la unión de pausas por instrumento con los pesos de la mejor época. La voz debe conservar la sensibilidad en canto sin aumentar las falsas notas instrumentales. La inferencia lee estos parámetros del archivo de pesos. El informe registra el F1 previo y posterior al ajuste. Para habilitar la parada anticipada, fijá una paciencia positiva en épocas. El valor predeterminado de esta corrida es cero, para completar las veinte.
+
+En `runs_five/`, los informes `diagnostico_100x10.json` y `diagnostico_500x20.json` incluyen las comparaciones emparejadas de Demucs y pistas aisladas, los errores de final de nota, el panel original y las voces atenuadas 6 y 12 dB. Los recortes adicionales de bajo se eligen por alturas de referencia fuera de 28–67, sin tocar la prueba. Los controles adicionales no seleccionan pesos. Los votos de octava resumen la energía espectral de notas aisladas y pueden reflejar armónicos. No se corrige la octava automáticamente.
+
+Para continuar una sesión interrumpida, adjuntá también la salida parcial compatible y configurá `PREVIOUS_OUTPUT`. Para inferencia conservá `shared_gated.pt` y `drums/advanced.pt`. Los archivos `_last.pt` guardan el estado para reanudar.
+
 ### Corrida intermedia de 100 canciones y 10 épocas
 
 Usá [entrenamiento_100x10.ipynb](kaggle/entrenamiento_100x10.ipynb) con GPU, Internet y Slakh2100 adjunto. La revisión fijada entrena desde cero con 80 temas, valida con 10 y reserva otros 10 para prueba. Toma un recorte de hasta 20 segundos por tema y 40 grabaciones de Vocadito. Las dos variantes compartidas usan 140 lotes de cuatro ventanas por instrumento y época. Batería recorre sus ventanas una vez por época. Los informes se guardan en `runs_five/`. El control vocal del piloto cuenta las falsas notas sobre el mismo fragmento instrumental de validación. Solo se pueden reanudar salidas de esta configuración y de la caché v4.
