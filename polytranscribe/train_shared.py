@@ -16,13 +16,13 @@ from torch import nn
 from .config import Config
 from .features import FEATURE_VERSION
 from .model import AdvancedPitchTranscriber, build_transcriber
-from .train import (CHECKPOINT_FORMAT, WindowDataset, atomic_torch_save,
-                    manifest_identity, predictions, split_files, summarize, training_loss)
+from .train import (CHECKPOINT_FORMAT, THRESHOLDS, WindowDataset, atomic_torch_save,
+                    manifest_identity, predictions, should_stop, split_files, summarize,
+                    training_loss)
 from .vocals import fit_vocal_floor, reject_vocals
 
 
 STEMS = AdvancedPitchTranscriber.STEMS
-THRESHOLDS = (0.25, 0.35, 0.45, 0.55, 0.65)
 
 
 def load_data(caches: dict[str, Path], batch_size: int, window_frames: int,
@@ -85,7 +85,7 @@ def training_schedule(datasets: dict, steps_per_stem: int, batch_size: int,
             yield stem, [next(streams[stem]) for _ in range(batch_size)]
 
 
-def score_stem(outputs, files, cfg, evidence=None, floor=None, threshold=None):
+def score_stem(outputs, files, cfg, evidence=None, floor=None, threshold=None, decoder=None):
     """Use the same level check as inference. Keep singing and leakage scores separate."""
     singing, negatives, gated = [], [], []
     blocked = 0
@@ -98,30 +98,32 @@ def score_stem(outputs, files, cfg, evidence=None, floor=None, threshold=None):
             (negatives if row["instrumental"] else singing).append(output)
         gated.append(output)
     options = THRESHOLDS if threshold is None else (threshold,)
-    chosen, scores = max(((t, summarize(gated, t, cfg)) for t in options),
+    chosen, scores = max(((t, summarize(gated, t, cfg, decoder=decoder)) for t in options),
                          key=lambda pair: (pair[1]["note"]["f1"], pair[1]["frame"]["f1"]))
     if evidence:
-        false_notes = summarize(negatives, chosen, cfg)["note"]["fp"]
+        false_notes = summarize(negatives, chosen, cfg, decoder=decoder)["note"]["fp"]
         minutes = sum(max(0, o[0].shape[-1] - 1) for o in negatives) * cfg.frame_seconds / 60
-        scores["singing_note"] = summarize(singing, chosen, cfg)["note"]
+        scores["singing_note"] = summarize(singing, chosen, cfg, decoder=decoder)["note"]
         scores["instrumental"] = {
             "clips": len(negatives), "minutes": minutes, "false_notes": false_notes,
             "false_notes_per_minute": false_notes / minutes if minutes else None,
             "before_level_check": summarize([o for o, p in zip(outputs, files)
-                                             if evidence[p.stem]["instrumental"]], chosen, cfg)["note"]["fp"]}
+                                             if evidence[p.stem]["instrumental"]], chosen, cfg,
+                                            decoder=decoder)["note"]["fp"]}
         scores["singing_clips_blocked"] = blocked
     return chosen, scores
 
 
 def evaluate(model, splits, configs, device, evidence=None, floor=None, *,
-             split="val", fixed=None):
+             split="val", fixed=None, decoders=None):
     result, thresholds = {}, {}
     for stem in STEMS:
         files = splits[stem][split]
         outputs = predictions(model, files, device, stem=stem)
         threshold, scores = score_stem(outputs, files, configs[stem],
                                       evidence if stem == "vocals" else None, floor,
-                                      fixed[stem] if fixed is not None else None)
+                                      fixed[stem] if fixed is not None else None,
+                                      (decoders or {}).get(stem))
         result[stem] = scores
         thresholds[stem] = threshold
     macro = sum(result[stem]["note"]["f1"] for stem in STEMS) / len(STEMS)
@@ -135,6 +137,9 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--variant", choices=("shared_plain", "shared_gated"), required=True)
     parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--patience", type=int, default=0, help="0 trains all requested epochs")
+    parser.add_argument("--calibrate", action="store_true",
+                        help="Tune note boundaries once on validation after epoch selection")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--window-frames", type=int, default=256)
     parser.add_argument("--steps-per-stem", type=int, default=100)
@@ -144,7 +149,7 @@ def main() -> None:
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--validation-only", action="store_true", help="Keep the test split sealed")
     args = parser.parse_args()
-    if (args.epochs < 1 or args.batch_size < 1 or args.window_frames < 16
+    if (args.epochs < 1 or args.patience < 0 or args.batch_size < 1 or args.window_frames < 16
             or args.steps_per_stem < 1 or args.learning_rate <= 0
             or args.checkpoint_every < 1 or args.max_runtime_minutes < 0):
         parser.error("Training sizes and learning rate must be positive")
@@ -217,6 +222,9 @@ def main() -> None:
     if start_epoch > args.epochs and best_checkpoint is not None:
         save_progress(start_epoch, start_step, loss_sum, loss_count)
     for epoch in range(start_epoch, args.epochs + 1):
+        if should_stop(history, args.patience, "val_macro_note_f1"):
+            save_progress(epoch, 0, 0.0, 0)
+            break
         schedule = list(training_schedule(datasets, args.steps_per_stem,
                                           args.batch_size, seed, epoch, evidence))
         first_step = start_step if epoch == start_epoch else 0
@@ -274,14 +282,22 @@ def main() -> None:
         raise ValueError("No completed epoch available")
     model.load_state_dict(best_checkpoint["model"])
     model.eval()
-    _, _, validation = evaluate(model, splits, configs, device, evidence, floor,
-                                fixed=best_checkpoint["thresholds"])
+    calibration = None
+    if args.calibrate:
+        from .calibration import calibrate
+        best_checkpoint, calibration = calibrate(model, best_checkpoint, splits, device, evidence)
+        atomic_torch_save(best_checkpoint, checkpoint)
+    chosen = dict(fixed=best_checkpoint["thresholds"], decoders=best_checkpoint.get("decoders"))
+    final_f1, _, validation = evaluate(model, splits, configs, device, evidence, floor, **chosen)
     scores = None
     if not args.validation_only:
         _, _, scores = evaluate(model, splits, configs, device, evidence, floor,
-                                split="test", fixed=best_checkpoint["thresholds"])
+                                split="test", **chosen)
     report = {"variant": args.variant, "best_epoch": best_checkpoint["epoch"],
-              "validation_macro_note_f1": best, "validation": validation,
+              "validation_macro_note_f1": final_f1, "validation": validation,
+              "selection_macro_note_f1": best, "calibration": calibration,
+              "stopped_early": len(history) < args.epochs,
+              "decoders": best_checkpoint.get("decoders", {}),
               "test": scores, "history": history, "thresholds": best_checkpoint["thresholds"],
               "vocal_floor_db": floor}
     (args.output / f"{args.variant}.json").write_text(
@@ -289,7 +305,7 @@ def main() -> None:
     print(json.dumps({"variant": args.variant,
                       "test_note_f1": {s: v["note"]["f1"] for s, v in scores.items()} if scores else None},
                      indent=2), flush=True)
-    write_status("complete", args.epochs + 1, 0)
+    write_status("complete", len(history) + 1, 0)
 
 
 if __name__ == "__main__":

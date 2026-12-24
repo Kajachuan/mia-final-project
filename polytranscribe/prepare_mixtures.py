@@ -27,7 +27,7 @@ from .stems import PITCH_RANGES, TARGET_STEMS, config_for_stem
 from .vocals import relative_db
 
 
-MIX_SCHEMA = 4
+MIX_SCHEMA = 5
 VOCAL_GAIN = 0.8
 ACCOMPANIMENT_GAIN = 0.45
 
@@ -148,7 +148,8 @@ def make_spec(slakh_root: Path, max_tracks: int, seconds: float) -> dict:
             "separator": MODEL, "slakh_root": str(slakh_root.resolve()),
             "max_slakh_tracks": max_tracks, "seconds": seconds,
             "vocal_gain": VOCAL_GAIN, "accompaniment_gain": ACCOMPANIMENT_GAIN,
-            "vocal_source": "Vocadito v3", "vocal_split": VOCAL_SPLIT, "shifts": 0}
+            "vocal_source": "Vocadito v3", "vocal_split": VOCAL_SPLIT, "shifts": 0,
+            "validation_backing_pool": 10}
 
 
 def compatible_spec(root: Path, spec: dict) -> bool:
@@ -162,7 +163,7 @@ def compatible_spec(root: Path, spec: dict) -> bool:
 
 
 def mix_vocal(vocal_path: Path, accompaniment_path: Path,
-              sample_rate: int) -> np.ndarray:
+              sample_rate: int, *, voice_db: float = 0.) -> np.ndarray:
     vocal, vocal_rate = sf.read(vocal_path, dtype="float32", always_2d=True)
     vocal = vocal.mean(axis=1)
     if vocal_rate != sample_rate:
@@ -180,7 +181,7 @@ def mix_vocal(vocal_path: Path, accompaniment_path: Path,
     backing[:min(len(backing), len(accompaniment))] = accompaniment[:len(backing)].mean(axis=1)
     vocal /= max(float(np.max(np.abs(vocal))), 1e-8)
     backing /= max(float(np.max(np.abs(backing))), 1e-8)
-    mixture = VOCAL_GAIN * vocal + ACCOMPANIMENT_GAIN * backing
+    mixture = (VOCAL_GAIN * 10 ** (voice_db / 20)) * vocal + ACCOMPANIMENT_GAIN * backing
     mixture /= max(1.0, float(np.max(np.abs(mixture))) / 0.98)
     return np.repeat(mixture[:, None], 2, axis=1)
 
@@ -292,7 +293,9 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
     for number, vocal_path in enumerate(audios, 1):
         index = int(vocal_path.stem.split("_")[1])
         split = vocal_split(index)
-        backing = grouped[split][(index - 1) % len(grouped[split])]
+        # Keep the four validation mixes identical to those from 100x10.
+        pool = grouped[split][:spec["validation_backing_pool"]] if split == "val" else grouped[split]
+        backing = pool[(index - 1) % len(pool)]
         mix_path = next((backing / f"mix{suffix}" for suffix in (".flac", ".wav")
                          if (backing / f"mix{suffix}").is_file()), None)
         if mix_path is None:

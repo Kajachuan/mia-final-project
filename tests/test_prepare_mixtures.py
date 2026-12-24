@@ -5,7 +5,9 @@ import soundfile as sf
 import torch
 import yaml
 
-from polytranscribe import prepare_five, prepare_mixtures
+from polytranscribe import prepare_five, prepare_mixtures, validate_five
+from polytranscribe.features import FEATURE_VERSION
+from polytranscribe.model import build_transcriber
 from polytranscribe.infer import write_midi
 from polytranscribe.stems import config_for_stem
 
@@ -15,11 +17,13 @@ def test_mixture_cache_uses_demucs_estimates_and_can_resume(tmp_path, monkeypatc
     for split in ("train", "validation", "test"):
         track = slakh / split / f"Track_{split}"
         (track / "MIDI").mkdir(parents=True)
+        (track / "stems").mkdir()
         sf.write(track / "mix.wav", np.full(6615, 0.1, dtype=np.float32), 22050)
         metadata = {"midi_dir": "MIDI", "stems": {}}
         for index, (stem, pitch) in enumerate(
                 (("Guitar", 40), ("Bass", 36), ("Piano", 60), ("Drums", 36)), 1):
             source = f"S{index:02d}"
+            sf.write(track / "stems" / f"{source}.wav", np.full(6615, .1, np.float32), 22050)
             write_midi([(0.05, 0.20, pitch)], track / "MIDI" / f"{source}.mid")
             metadata["stems"][source] = {"inst_class": stem, "is_drum": stem == "Drums"}
         (track / "metadata.yaml").write_text(yaml.safe_dump(metadata), encoding="utf-8")
@@ -85,3 +89,26 @@ def test_mixture_cache_uses_demucs_estimates_and_can_resume(tmp_path, monkeypatc
     prepare_mixtures.prepare(slakh, vocals, paused, 0, 0.3, resume_root=output,
                              separator=FakeSeparator(), device=torch.device("cpu"))
     assert json.loads((paused / "mix_status.json").read_text())["status"] == "complete"
+
+    # Exercise the diagnostics with the same cache, including old checkpoint defaults.
+    monkeypatch.setattr(validate_five, "pitch_features", fake_pitch)
+    monkeypatch.setattr(validate_five, "separate_waveform", fake_separate)
+    monkeypatch.setattr(validate_five, "get_model", lambda name: FakeSeparator())
+    stems = ("guitar", "piano", "bass", "vocals")
+    model = build_transcriber("pitched", "shared_gated", 43)
+    weights = dict(variant="shared_gated", stem="shared", epoch=1, model=model.state_dict(),
+                   configs={s: config_for_stem(s).to_dict() for s in stems},
+                   thresholds=dict.fromkeys(stems, .65), feature_version=FEATURE_VERSION)
+    checkpoint = tmp_path / "shared_gated.pt"
+    torch.save(weights, checkpoint)
+    report = validate_five.run(slakh, vocals, output, checkpoint, tmp_path / "compare.json", True)
+    assert report["test"] is None
+    for stem in ("guitar", "piano", "bass"):
+        assert report["paired"][stem]["tracks"] == ["Track_validation"]
+        assert report["paired"][stem]["demucs"] == report["paired"][stem]["isolated"]
+    assert set(report["quiet_voice_db"]) == {"-6", "-12"}
+    assert len(report["quiet_voice_db"]["-12"]["files"]) == 4
+    weights["decoders"] = {s: {} for s in stems}
+    torch.save(weights, checkpoint)
+    report = validate_five.run(slakh, vocals, output, checkpoint, tmp_path / "final.json")
+    assert report["bass_stress"]["f1"] is None

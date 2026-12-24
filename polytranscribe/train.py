@@ -24,6 +24,15 @@ from .model import build_transcriber, predict_in_chunks
 
 
 CHECKPOINT_FORMAT = 3
+THRESHOLDS = (0.25, 0.35, 0.45, 0.55, 0.65, 0.70, 0.75, 0.80)
+
+
+def should_stop(history, patience, metric):
+    """Count epochs since the first best score, also after a resume."""
+    if not patience or not history:
+        return False
+    best = max(history, key=lambda row: row[metric])
+    return history[-1]["epoch"] - best["epoch"] >= patience
 
 
 def manifest_identity(manifest: dict) -> str:
@@ -126,7 +135,8 @@ def predictions(model: nn.Module, files: list[Path], device: torch.device,
     return outputs
 
 
-def summarize(outputs, threshold: float, cfg: Config, task: str = "pitched") -> dict:
+def summarize(outputs, threshold: float, cfg: Config, task: str = "pitched", *,
+              decoder=None) -> dict:
     frame_counts = {"tp": 0, "fp": 0, "fn": 0}
     polyphonic_counts = {"tp": 0, "fp": 0, "fn": 0, "frames": 0}
     note_counts = {"tp": 0, "fp": 0, "fn": 0}
@@ -135,7 +145,7 @@ def summarize(outputs, threshold: float, cfg: Config, task: str = "pitched") -> 
         frame = frame_scores(note >= threshold, target)
         polyphonic = frame_scores_by_polyphony(note >= threshold, target)
         estimated = (decode_drums(note, cfg, threshold=threshold) if task == "drums"
-                     else decode_notes(note, onset, cfg, threshold=threshold))
+                     else decode_notes(note, onset, cfg, threshold=threshold, **(decoder or {})))
         notes = note_scores(estimated, reference, offset_ratio=None if task == "drums" else 0.2)
         onsets = note_scores(estimated, reference, offset_ratio=None)
         for key in frame_counts:
@@ -163,6 +173,7 @@ def main() -> None:
     parser.add_argument("--variant", required=True,
                         choices=("baseline", "gated", "advanced_plain", "advanced_gated", "advanced"))
     parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--patience", type=int, default=0, help="0 trains all requested epochs")
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--window-frames", type=int)
     parser.add_argument("--resume", type=Path, help="Previous *_last.pt, including from /kaggle/input")
@@ -171,7 +182,7 @@ def main() -> None:
     parser.add_argument("--max-runtime-minutes", type=float, default=0,
                         help="Stop cleanly at a batch boundary before a session limit; 0 disables")
     args = parser.parse_args()
-    if (args.epochs < 1 or (args.batch_size is not None and args.batch_size < 1)
+    if (args.epochs < 1 or args.patience < 0 or (args.batch_size is not None and args.batch_size < 1)
             or (args.window_frames is not None and args.window_frames < 16)
             or args.checkpoint_every < 1 or args.max_runtime_minutes < 0):
         parser.error("epochs, batch size and checkpoint interval must be positive; runtime must be nonnegative")
@@ -260,6 +271,9 @@ def main() -> None:
     if start_epoch > cfg.epochs and best_checkpoint is not None:
         save_progress(start_epoch, start_batch, epoch_loss_sum, epoch_loss_count)
     for epoch in range(start_epoch, cfg.epochs + 1):
+        if should_stop(history, args.patience, "val_note_f1"):
+            save_progress(epoch, 0, 0.0, 0)
+            break
         order_generator = torch.Generator().manual_seed(cfg.seed + epoch)
         order = torch.randperm(len(dataset), generator=order_generator).tolist()
         total_batches = (len(order) + cfg.batch_size - 1) // cfg.batch_size
@@ -293,7 +307,7 @@ def main() -> None:
                 print(f"Paused at epoch {epoch}, batch {next_batch}; resume from {last_checkpoint}", flush=True)
                 return
         val_outputs = predictions(model, files["val"], device)
-        options = [(t, summarize(val_outputs, t, cfg, task)) for t in (0.25, 0.35, 0.45, 0.55, 0.65)]
+        options = [(t, summarize(val_outputs, t, cfg, task)) for t in THRESHOLDS]
         threshold, val = max(options, key=lambda pair: (pair[1]["note"]["f1"],
                                                           pair[1]["frame"]["f1"]))
         row = {"epoch": epoch, "loss": loss_sum / max(loss_count, 1), "threshold": threshold,
@@ -320,12 +334,13 @@ def main() -> None:
     result = {"variant": args.variant, "task": task, "stem": stem,
               "best_epoch": best_checkpoint["epoch"], "threshold": threshold,
               "validation": val, "test": test, "history": history,
+              "stopped_early": len(history) < cfg.epochs,
               "split": manifest.get("split", "dataset-defined train/validation/test")}
     (args.output / f"{args.variant}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps({"variant": args.variant, "test": test}, indent=2))
     if args.variant in ("baseline", "advanced_plain") and task == "pitched":
         fixed_val_outputs = predictions(model, files["val"], device, fixed_gate=True)
-        fixed_options = [(t, summarize(fixed_val_outputs, t, cfg, task)) for t in (0.25, 0.35, 0.45, 0.55, 0.65)]
+        fixed_options = [(t, summarize(fixed_val_outputs, t, cfg, task)) for t in THRESHOLDS]
         fixed_threshold, fixed_val = max(fixed_options, key=lambda pair: (pair[1]["note"]["f1"],
                                                                      pair[1]["frame"]["f1"]))
         fixed_test = None if args.validation_only else summarize(
@@ -338,7 +353,7 @@ def main() -> None:
         fixed_checkpoint = {**best_checkpoint, "threshold": fixed_threshold, "gate_mode": "paper_fixed"}
         atomic_torch_save(fixed_checkpoint, args.output / f"{prefix}.pt")
         print(json.dumps({"variant": prefix, "test": fixed_test}, indent=2))
-    write_status("complete", cfg.epochs + 1, 0)
+    write_status("complete", len(history) + 1, 0)
 
 
 if __name__ == "__main__":

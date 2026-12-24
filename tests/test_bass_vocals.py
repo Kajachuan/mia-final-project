@@ -103,7 +103,7 @@ def test_train_with_negatives_and_use_saved_floor(tmp_path, monkeypatch):
         (cache / "manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setattr(sys, "argv", ["train_shared", "--guitar-cache", str(tmp_path / "guitar"),
         "--aux-cache", str(tmp_path), "--output", str(tmp_path), "--variant", "shared_plain",
-        "--validation-only", "--window-frames", "16", "--steps-per-stem", "1", "--epochs", "1"])
+        "--validation-only", "--calibrate", "--window-frames", "16", "--steps-per-stem", "1", "--epochs", "1"])
     train_shared.main()
     report = json.loads((tmp_path / "shared_plain.json").read_text())
     assert report["test"] is None and report["vocal_floor_db"] == -18
@@ -117,6 +117,10 @@ def test_train_with_negatives_and_use_saved_floor(tmp_path, monkeypatch):
     assert infer.transcribe_stem(tmp_path / "residual.wav", checkpoint, tmp_path / "out.mid",
                                   "vocals", mixture=tmp_path / "mix.wav") == 0
     saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    assert saved["decoders"] == report["decoders"]
+    assert set(saved["decoders"]) == set(train_shared.STEMS)
+    assert report["validation_macro_note_f1"] >= report["selection_macro_note_f1"]
+    assert report["calibration"]["vocals"]["selected"]["false_notes"] == 0
     saved["configs"]["bass"]["midi_min"] = 28
     saved["configs"]["bass"]["midi_max"] = 67
     old = tmp_path / "old.pt"

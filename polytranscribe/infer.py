@@ -145,7 +145,7 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         events = (decode_drums(note_prob, cfg, threshold=threshold)
                   if task == "drums" else
                   decode_notes(note_prob, torch.sigmoid(onset[0]).cpu().numpy(),
-                               cfg, threshold=threshold))
+                               cfg, threshold=threshold, **saved.get("decoders", {}).get(stem, {})))
     write_midi(events, midi_path, stem=stem)
     return len(events)
 

@@ -94,10 +94,7 @@ def decode_drums(probabilities: np.ndarray, cfg: Config,
     return sorted(events)
 
 
-def note_scores(predicted: list[tuple[float, float, int]],
-                reference: list[tuple[float, float, int]],
-                onset_tolerance: float = 0.05,
-                offset_ratio: float | None = 0.2) -> dict[str, float]:
+def matched_notes(predicted, reference, onset_tolerance=0.05, offset_ratio=0.2):
     """Standard mir_eval one-to-one pitch/onset/optional offset matching."""
     def arrays(events):
         intervals = np.asarray([(start, end) for start, end, _ in events], dtype=float).reshape(-1, 2)
@@ -105,14 +102,21 @@ def note_scores(predicted: list[tuple[float, float, int]],
         hz = 440.0 * 2.0 ** ((midi - 69.0) / 12.0)
         return intervals, hz
 
-    matched = 0
     if predicted and reference:
         ref_intervals, ref_hz = arrays(reference)
         est_intervals, est_hz = arrays(predicted)
-        matched = len(mir_eval.transcription.match_notes(
+        return mir_eval.transcription.match_notes(
             ref_intervals, ref_hz, est_intervals, est_hz,
             onset_tolerance=onset_tolerance, pitch_tolerance=50.0,
-            offset_ratio=offset_ratio, offset_min_tolerance=0.05))
+            offset_ratio=offset_ratio, offset_min_tolerance=0.05)
+    return []
+
+
+def note_scores(predicted: list[tuple[float, float, int]],
+                reference: list[tuple[float, float, int]],
+                onset_tolerance: float = 0.05,
+                offset_ratio: float | None = 0.2) -> dict[str, float]:
+    matched = len(matched_notes(predicted, reference, onset_tolerance, offset_ratio))
     precision = matched / len(predicted) if predicted else 0.0
     recall = matched / len(reference) if reference else 0.0
     return {"precision": precision, "recall": recall, "f1": f1(precision, recall),
