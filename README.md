@@ -36,6 +36,10 @@ En los informes de los modelos compartidos, `validation.vocals.note` incluye los
 
 Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggle/piloto_cinco_pistas.ipynb). Usa 20 piezas, 40 voces y una época. Evalúa solo en validación y reserva la prueba para la corrida definitiva. El [informe de revisión](docs/Revision_entrenamiento.md) detalla las pruebas locales y los cambios en las etiquetas y las particiones. Generá cachés nuevas y usá estados de entrenamiento del formato 3 para reanudar.
 
+### Corrida intermedia de 100 canciones y 10 épocas
+
+Usá [entrenamiento_100x10.ipynb](kaggle/entrenamiento_100x10.ipynb) con GPU, Internet y Slakh2100 adjunto. La revisión fijada entrena desde cero con 80 temas, valida con 10 y reserva otros 10 para prueba. Toma un recorte de hasta 20 segundos por tema y 40 grabaciones de Vocadito. Las dos variantes compartidas usan 140 lotes de cuatro ventanas por instrumento y época. Batería recorre sus ventanas una vez por época. Los informes se guardan en `runs_five/`. El control vocal del piloto cuenta las falsas notas sobre el mismo fragmento instrumental de validación. Solo se pueden reanudar salidas de esta configuración y de la caché v4.
+
 ### Entrenamiento completo
 
 1. Adjuntar [Slakh2100](https://www.kaggle.com/datasets/alonhaviv/slakh2100) como **Add Input** y abrir [train_five_stems.ipynb](kaggle/train_five_stems.ipynb). El notebook busca `/kaggle/input/datasets/alonhaviv/slakh2100/slakh2100_flac_redux`, con alternativa para el montaje corto. GuitarSet es opcional para el benchmark externo.
