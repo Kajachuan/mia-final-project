@@ -43,7 +43,8 @@ def transcribe_mix(audio: Path, models_root: Path, output_dir: Path) -> dict:
     for stem in TARGET_STEMS:
         midi_path = output_dir / f"{stem}.mid"
         if stem != "drums" and models[stem] == models_root / "shared_gated.pt":
-            note_counts[stem] = transcribe_stem(stems[stem], models[stem], midi_path, stem)
+            note_counts[stem] = transcribe_stem(stems[stem], models[stem], midi_path, stem,
+                                               mixture=audio if stem == "vocals" else None)
         else:
             note_counts[stem] = transcribe_stem(stems[stem], models[stem], midi_path)
         estimated[stem] = midi_events(midi_path)

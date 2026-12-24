@@ -89,7 +89,8 @@ def drum_targets(events: list[tuple[float, float, int]], frames: int,
 
 
 def cache_example(audio: torch.Tensor, events: list[tuple[float, float, int]],
-                  stem: str, output: Path, device: torch.device) -> int:
+                  stem: str, output: Path, device: torch.device, *,
+                  vocal_db: float | None = None) -> int:
     cfg = config_for_stem(stem)
     x = drum_features(audio, cfg, device) if stem == "drums" else pitch_features(audio, cfg, device)
     if stem == "drums":
@@ -105,7 +106,8 @@ def cache_example(audio: torch.Tensor, events: list[tuple[float, float, int]],
         # The reference interval is clipped, but a carried note has no new attack.
         events = [(max(0.0, start), end, pitch) for start, end, pitch in events]
     output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(output, x=x, y=y, onset=onset,
+    extra = {} if vocal_db is None else {"vocal_db": vocal_db}
+    np.savez_compressed(output, x=x, y=y, onset=onset, **extra,
                         events=np.asarray(events, dtype=np.float32).reshape(-1, 3))
     return omitted
 

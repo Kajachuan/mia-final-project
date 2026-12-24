@@ -19,7 +19,7 @@ from polytranscribe.stems import DRUM_MIDI, TARGET_STEMS, config_for_stem
 def test_stem_configs_and_drum_decoder():
     assert set(TARGET_STEMS) == {"vocals", "drums", "bass", "guitar", "piano"}
     assert config_for_stem("vocals").midi_min == 36
-    assert config_for_stem("bass").midi_min == 28
+    assert (config_for_stem("bass").midi_min, config_for_stem("bass").midi_max) == (16, 84)
     assert config_for_stem("piano").midi_max == 108
     cfg = config_for_stem("drums")
     probabilities = np.zeros((len(DRUM_MIDI), 32), dtype=np.float32)

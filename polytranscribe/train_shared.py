@@ -18,6 +18,7 @@ from .features import FEATURE_VERSION
 from .model import AdvancedPitchTranscriber, build_transcriber
 from .train import (CHECKPOINT_FORMAT, WindowDataset, atomic_torch_save,
                     manifest_identity, predictions, split_files, summarize, training_loss)
+from .vocals import fit_vocal_floor, reject_vocals
 
 
 STEMS = AdvancedPitchTranscriber.STEMS
@@ -46,30 +47,81 @@ def load_data(caches: dict[str, Path], batch_size: int, window_frames: int,
 def shared_cache_identity(manifests: dict, batch_size: int, window_frames: int,
                           steps_per_stem: int, learning_rate: float) -> str:
     fields = {"manifests": {stem: manifest_identity(manifests[stem]) for stem in STEMS},
+              "sampling": "shuffled-vocal-pairs-v1",
+              "vocal_evidence": manifests["vocals"].get("vocal_evidence"),
               "batch_size": batch_size, "window_frames": window_frames,
               "steps_per_stem": steps_per_stem, "learning_rate": learning_rate}
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def training_schedule(datasets: dict, steps_per_stem: int, batch_size: int,
-                      seed: int, epoch: int):
+                      seed: int, epoch: int, evidence: dict | None = None):
     """Fixed balanced order makes mid-epoch resume independent of loader state."""
     generator = torch.Generator().manual_seed(seed + epoch)
+
+    def shuffled(pool):
+        if not pool:
+            raise ValueError("Empty training pool")
+        while True:
+            for i in torch.randperm(len(pool), generator=generator).tolist():
+                yield pool[i]
+
+    streams = {stem: shuffled(range(len(datasets[stem]))) for stem in STEMS}
+    if evidence:
+        pools = {False: [], True: []}
+        for i, (path, _) in enumerate(datasets["vocals"].windows):
+            pools[evidence[path.stem]["instrumental"]].append(i)
+        singing, negatives = shuffled(pools[False]), shuffled(pools[True])
+
+        def balanced():
+            while True:
+                yield next(singing)
+                yield next(negatives)
+
+        streams["vocals"] = balanced()
     for _ in range(steps_per_stem):
         for index in torch.randperm(len(STEMS), generator=generator).tolist():
             stem = STEMS[index]
-            choices = torch.randint(len(datasets[stem]), (batch_size,), generator=generator)
-            yield stem, choices.tolist()
+            yield stem, [next(streams[stem]) for _ in range(batch_size)]
 
 
-def evaluate(model, splits, configs, device):
+def score_stem(outputs, files, cfg, evidence=None, floor=None, threshold=None):
+    """Use the same level check as inference. Keep singing and leakage scores separate."""
+    singing, negatives, gated = [], [], []
+    blocked = 0
+    for output, path in zip(outputs, files, strict=True):
+        if evidence:
+            row = evidence[path.stem]
+            if reject_vocals(row["db"], floor):
+                output = (np.zeros_like(output[0]), *output[1:])
+                blocked += int(not row["instrumental"])
+            (negatives if row["instrumental"] else singing).append(output)
+        gated.append(output)
+    options = THRESHOLDS if threshold is None else (threshold,)
+    chosen, scores = max(((t, summarize(gated, t, cfg)) for t in options),
+                         key=lambda pair: (pair[1]["note"]["f1"], pair[1]["frame"]["f1"]))
+    if evidence:
+        false_notes = summarize(negatives, chosen, cfg)["note"]["fp"]
+        minutes = sum(max(0, o[0].shape[-1] - 1) for o in negatives) * cfg.frame_seconds / 60
+        scores["singing_note"] = summarize(singing, chosen, cfg)["note"]
+        scores["instrumental"] = {
+            "clips": len(negatives), "minutes": minutes, "false_notes": false_notes,
+            "false_notes_per_minute": false_notes / minutes if minutes else None,
+            "before_level_check": summarize([o for o, p in zip(outputs, files)
+                                             if evidence[p.stem]["instrumental"]], chosen, cfg)["note"]["fp"]}
+        scores["singing_clips_blocked"] = blocked
+    return chosen, scores
+
+
+def evaluate(model, splits, configs, device, evidence=None, floor=None, *,
+             split="val", fixed=None):
     result, thresholds = {}, {}
     for stem in STEMS:
-        outputs = predictions(model, splits[stem]["val"], device, stem=stem)
-        threshold, scores = max(((threshold, summarize(outputs, threshold, configs[stem]))
-                                 for threshold in THRESHOLDS),
-                                key=lambda pair: (pair[1]["note"]["f1"],
-                                                  pair[1]["frame"]["f1"]))
+        files = splits[stem][split]
+        outputs = predictions(model, files, device, stem=stem)
+        threshold, scores = score_stem(outputs, files, configs[stem],
+                                      evidence if stem == "vocals" else None, floor,
+                                      fixed[stem] if fixed is not None else None)
         result[stem] = scores
         thresholds[stem] = threshold
     macro = sum(result[stem]["note"]["f1"] for stem in STEMS) / len(STEMS)
@@ -108,6 +160,11 @@ def main() -> None:
     torch.manual_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_transcriber("pitched", args.variant, configs["guitar"].pitches).to(device)
+    model.pitch_offsets = {stem: cfg.midi_min for stem, cfg in configs.items()}
+    evidence = manifests["vocals"].get("vocal_evidence")
+    floor = fit_vocal_floor(evidence, manifests["vocals"]["file_splits"]) if evidence else None
+    if evidence:
+        print("Vocal level floor (dB relative to mix)", floor, flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     onset_loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(10.0, device=device), reduction="none")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -161,7 +218,7 @@ def main() -> None:
         save_progress(start_epoch, start_step, loss_sum, loss_count)
     for epoch in range(start_epoch, args.epochs + 1):
         schedule = list(training_schedule(datasets, args.steps_per_stem,
-                                          args.batch_size, seed, epoch))
+                                          args.batch_size, seed, epoch, evidence))
         first_step = start_step if epoch == start_epoch else 0
         if first_step > len(schedule):
             raise ValueError("Resume step exceeds the epoch schedule")
@@ -191,10 +248,13 @@ def main() -> None:
                 print(f"Paused at epoch {epoch}, step {next_step}", flush=True)
                 return
         model.eval()
-        macro, thresholds, validation = evaluate(model, splits, configs, device)
+        macro, thresholds, validation = evaluate(model, splits, configs, device, evidence, floor)
         row = {"epoch": epoch, "loss": running_loss / max(1, batches),
                "val_macro_note_f1": macro,
                "val_note_f1_by_stem": {stem: validation[stem]["note"]["f1"] for stem in STEMS}}
+        if evidence:
+            row["vocal_false_notes_per_minute"] = validation["vocals"]["instrumental"]["false_notes_per_minute"]
+            row["singing_note_f1"] = validation["vocals"]["singing_note"]["f1"]
         history.append(row)
         print(json.dumps(row), flush=True)
         if macro > best:
@@ -205,6 +265,8 @@ def main() -> None:
                                "configs": {stem: configs[stem].to_dict() for stem in STEMS},
                                "thresholds": thresholds, "cache_identity": cache_identity,
                                "epoch": epoch}
+            if evidence:
+                best_checkpoint["vocal_floor_db"] = floor
             atomic_torch_save(best_checkpoint, checkpoint)
         save_progress(epoch + 1, 0, 0.0, 0)
         write_status("in_progress", epoch + 1, 0)
@@ -212,16 +274,16 @@ def main() -> None:
         raise ValueError("No completed epoch available")
     model.load_state_dict(best_checkpoint["model"])
     model.eval()
-    _, _, validation = evaluate(model, splits, configs, device)
+    _, _, validation = evaluate(model, splits, configs, device, evidence, floor,
+                                fixed=best_checkpoint["thresholds"])
     scores = None
     if not args.validation_only:
-        scores = {}
-        for stem in STEMS:
-            outputs = predictions(model, splits[stem]["test"], device, stem=stem)
-            scores[stem] = summarize(outputs, best_checkpoint["thresholds"][stem], configs[stem])
+        _, _, scores = evaluate(model, splits, configs, device, evidence, floor,
+                                split="test", fixed=best_checkpoint["thresholds"])
     report = {"variant": args.variant, "best_epoch": best_checkpoint["epoch"],
               "validation_macro_note_f1": best, "validation": validation,
-              "test": scores, "history": history, "thresholds": best_checkpoint["thresholds"]}
+              "test": scores, "history": history, "thresholds": best_checkpoint["thresholds"],
+              "vocal_floor_db": floor}
     (args.output / f"{args.variant}.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps({"variant": args.variant,

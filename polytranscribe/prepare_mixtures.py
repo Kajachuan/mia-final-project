@@ -23,10 +23,11 @@ from .prepare_five import (VOCAL_SPLIT, cache_example, slakh_splits, vocadito_no
                            vocal_files, vocal_split)
 from .separate import MODEL, separate_waveform
 from .slakh import source_dir, track_dirs
-from .stems import TARGET_STEMS, config_for_stem
+from .stems import PITCH_RANGES, TARGET_STEMS, config_for_stem
+from .vocals import relative_db
 
 
-MIX_SCHEMA = 3
+MIX_SCHEMA = 4
 VOCAL_GAIN = 0.8
 ACCOMPANIMENT_GAIN = 0.45
 
@@ -89,17 +90,18 @@ def instrumental_events(track: Path, metadata: dict, stem: str) -> list[tuple[fl
 
 
 def atomic_cache(audio: torch.Tensor, events: list[tuple[float, float, int]],
-                 stem: str, path: Path, device: torch.device) -> int:
+                 stem: str, path: Path, device: torch.device, *,
+                 vocal_db: float | None = None) -> int:
     temporary = path.with_name(path.stem + ".partial.npz")
     try:
-        omitted = cache_example(audio, events, stem, temporary, device)
+        omitted = cache_example(audio, events, stem, temporary, device, vocal_db=vocal_db)
         temporary.replace(path)
         return omitted
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def reuse_cache(path: Path, previous: Path | None) -> bool:
+def reuse_cache(path: Path, previous: Path | None, *, stem: str | None = None) -> bool:
     """Reuse complete NPZ files; an interrupted write is regenerated."""
     candidates = (path, previous) if previous else (path,)
     for candidate in candidates:
@@ -113,6 +115,13 @@ def reuse_cache(path: Path, previous: Path | None) -> bool:
                     valid = (x.ndim == 3 and y.ndim == 2 and x.shape[-1] == y.shape[-1] > 0
                              and onset.shape == y.shape and events.ndim == 2 and events.shape[1] == 3
                              and all(np.isfinite(a).all() for a in (x, y, onset, events)))
+                    if stem:
+                        cfg = config_for_stem(stem)
+                        expected = (1, cfg.n_mels) if stem == "drums" else (10, cfg.pitches)
+                        valid = valid and x.shape[:2] == expected and y.shape[0] == cfg.pitches
+                    if stem == "vocals":
+                        valid = (valid and "vocal_db" in archive and archive["vocal_db"].ndim == 0
+                                 and np.isfinite(archive["vocal_db"].item()))
             if valid:
                 if candidate != path:
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -123,8 +132,19 @@ def reuse_cache(path: Path, previous: Path | None) -> bool:
     return False
 
 
+def bass_audit(counts: Counter) -> dict:
+    low, high = PITCH_RANGES["bass"]
+    return {"events": sum(counts.values()), "min": min(counts, default=None),
+            "max": max(counts, default=None),
+            "recovered": sum(n for p, n in counts.items() if low <= p <= high and not 28 <= p <= 67),
+            "below": sum(n for p, n in counts.items() if p < low),
+            "above": sum(n for p, n in counts.items() if p > high)}
+
+
 def make_spec(slakh_root: Path, max_tracks: int, seconds: float) -> dict:
     return {"schema": MIX_SCHEMA, "feature_version": FEATURE_VERSION,
+            "pitch_ranges": {stem: list(bounds) for stem, bounds in PITCH_RANGES.items()},
+            "vocal_negatives": "Slakh Demucs estimates",
             "separator": MODEL, "slakh_root": str(slakh_root.resolve()),
             "max_slakh_tracks": max_tracks, "seconds": seconds,
             "vocal_gain": VOCAL_GAIN, "accompaniment_gain": ACCOMPANIMENT_GAIN,
@@ -213,6 +233,14 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
 
     manifests = {stem: {"counts": Counter(), "file_splits": {}, "out_of_range_notes": 0}
                  for stem in TARGET_STEMS}
+    vocal_evidence = {}
+    bass_counts = {split: Counter() for split in grouped}
+
+    def register_vocal(path, instrumental):
+        with np.load(path) as archive:
+            vocal_evidence[path.stem] = {"instrumental": instrumental,
+                                         "db": float(archive["vocal_db"].item())}
+
     write_status("in_progress", "slakh", 0, len(splits))
     for number, (track, split) in enumerate(sorted(splits.items()), 1):
         metadata = yaml.safe_load((track / "metadata.yaml").read_text(encoding="utf-8"))
@@ -221,15 +249,19 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
         if mix_path is None:
             raise FileNotFoundError(f"Missing mixture in {track}")
         name = f"{split}_{track.name}"
-        targets = {stem: output / stem / f"{name}.npz"
-                   for stem in ("guitar", "bass", "piano", "drums")}
+        targets = {stem: output / stem / f"{name}.npz" for stem in TARGET_STEMS}
         previous = {stem: resume_root / stem / f"{name}.npz" if resume_root else None
                     for stem in targets}
-        pending = [stem for stem in targets if not reuse_cache(targets[stem], previous[stem])]
+        pending = [stem for stem in targets
+                   if not reuse_cache(targets[stem], previous[stem], stem=stem)]
         start_frame, frames, rate = excerpt_bounds(mix_path, seconds, name)
         start, duration = start_frame / rate, frames / rate
         references = {stem: clip_events(instrumental_events(track, metadata, stem), start,
-                                        duration, drums=stem == "drums") for stem in targets}
+                                        duration, drums=stem == "drums")
+                      for stem in targets if stem != "vocals"}
+        # The Demucs vocal residual on an instrumental mix is a hard negative.
+        references["vocals"] = []
+        bass_counts[split].update(pitch for _, _, pitch in references["bass"])
         if pending:
             excerpt, _, _ = read_excerpt(mix_path, seconds, name)
             model = get_separator()
@@ -237,8 +269,11 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
             for stem in pending:
                 audio = estimated_audio(estimates[stem], model.samplerate,
                                         config_for_stem(stem).sample_rate)
+                db = (relative_db(estimates[stem].T.cpu().numpy(), excerpt)
+                      if stem == "vocals" else None)
                 manifests[stem]["out_of_range_notes"] += atomic_cache(
-                    audio, references[stem], stem, targets[stem], device)
+                    audio, references[stem], stem, targets[stem], device, vocal_db=db)
+        register_vocal(targets["vocals"], True)
         for stem, path in targets.items():
             if stem not in pending:
                 with np.load(path) as archive:
@@ -268,18 +303,20 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
         name = f"{split}_{vocal_path.stem}"
         target = output / "vocals" / f"{name}.npz"
         old = resume_root / "vocals" / f"{name}.npz" if resume_root else None
-        if not reuse_cache(target, old):
+        if not reuse_cache(target, old, stem="vocals"):
             model = get_separator()
             mixture = mix_vocal(vocal_path, mix_path, model.samplerate)
             estimate = separate_waveform(model, mixture, model.samplerate, device)["vocals"]
             audio = estimated_audio(estimate, model.samplerate,
                                     config_for_stem("vocals").sample_rate)
             manifests["vocals"]["out_of_range_notes"] += atomic_cache(
-                audio, vocadito_notes(note_path), "vocals", target, device)
+                audio, vocadito_notes(note_path), "vocals", target, device,
+                vocal_db=relative_db(estimate.T.cpu().numpy(), mixture))
         else:
             with np.load(target) as archive:
                 manifests["vocals"]["out_of_range_notes"] += max(
                     0, len(vocadito_notes(note_path)) - len(archive["events"]))
+        register_vocal(target, False)
         manifests["vocals"]["counts"][split] += 1
         manifests["vocals"]["file_splits"][name] = split
         if number % 10 == 0:
@@ -301,8 +338,15 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
                     "input_domain": "demucs_estimate_from_mix",
                     "separator": MODEL, "mix_seconds": seconds,
                     "source": json.dumps(spec, sort_keys=True),
-                    "split": (VOCAL_SPLIT + " with matching Slakh split accompaniment"
+                    "split": (VOCAL_SPLIT + " with matching Slakh accompaniment and negatives"
                               if stem == "vocals" else "Slakh2100-redux official split")}
+        if stem == "vocals":
+            complete["vocal_evidence"] = vocal_evidence
+        if stem == "bass":
+            complete["range_audit"] = {split: bass_audit(counts)
+                                       for split, counts in bass_counts.items()}
+            print("Bass coverage", {s: complete["range_audit"][s] for s in ("train", "val")},
+                  flush=True)
         target_manifest = output / stem / "manifest.json"
         temporary_manifest = target_manifest.with_name("manifest.partial.json")
         temporary_manifest.write_text(json.dumps(complete, indent=2), encoding="utf-8")

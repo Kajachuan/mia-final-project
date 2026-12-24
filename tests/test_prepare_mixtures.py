@@ -64,10 +64,18 @@ def test_mixture_cache_uses_demucs_estimates_and_can_resume(tmp_path, monkeypatc
         assert archive["events"][0, 2] == config_for_stem("guitar").midi_min
     with np.load(output / "vocals" / "train_vocadito_1.npz") as archive:
         assert archive["events"][0, 2] == 69
+    info = json.loads((output / "vocals" / "manifest.json").read_text())
+    assert info["counts"] == {"train": 33, "val": 5, "test": 5}
+    assert not info["vocal_evidence"]["train_vocadito_1"]["instrumental"]
+    assert info["vocal_evidence"]["val_Track_validation"]["instrumental"]
+    with np.load(output / "vocals" / "train_Track_train.npz") as archive:
+        assert not archive["y"].any() and not archive["onset"].any()
+        assert archive["events"].shape == (0, 3) and "vocal_db" in archive
     continued = tmp_path / "continued"
     prepare_mixtures.prepare(slakh, vocals, continued, 0, 0.3, resume_root=output,
                              separator=FakeSeparator(), device=torch.device("cpu"))
     assert len(calls) == 43
+    assert json.loads((continued / "vocals" / "manifest.json").read_text()) == info
     assert (continued / "piano" / "test_Track_test.npz").is_file()
     paused = tmp_path / "paused"
     prepare_mixtures.prepare(slakh, vocals, paused, 0, 0.3,

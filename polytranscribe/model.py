@@ -136,6 +136,7 @@ class AdvancedPitchTranscriber(nn.Module):
         self.shared = shared
         self.input = nn.Conv2d(6, 64, 3, padding=1)
         if shared:
+            self.pitch_offsets = {stem: limits[0] for stem, limits in PITCH_RANGES.items()}
             self.stem_condition = nn.Embedding(len(self.STEMS), 128)
             nn.init.zeros_(self.stem_condition.weight)
         self.high = nn.Sequential(ResidualBlock(64, 1), ResidualBlock(64, 2))
@@ -168,7 +169,7 @@ class AdvancedPitchTranscriber(nn.Module):
             raise ValueError("Stem conditioning requires a shared model")
         high = self.high(encoded)
         low = self.attention(self.down(high),
-                             pitch_offset=PITCH_RANGES[stem][0] if self.shared else 0)
+                             pitch_offset=self.pitch_offsets[stem] if self.shared else 0)
         context = F.interpolate(low, size=high.shape[-2:], mode="bilinear", align_corners=False)
         hidden = self.fusion(high + context)
         onset = self.onset_head(hidden).squeeze(1)

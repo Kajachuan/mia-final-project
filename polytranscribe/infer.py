@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import mido
+import soundfile as sf
 import torch
 
 from .config import Config
@@ -13,6 +14,7 @@ from .features import FEATURE_VERSION, drum_features, load_audio, pitch_features
 from .metrics import decode_drums, decode_notes, paper_voicing_gate
 from .model import build_transcriber, predict_in_chunks
 from .stems import TARGET_STEMS
+from .vocals import reject_vocals, relative_db
 
 
 @lru_cache(maxsize=6)
@@ -23,6 +25,8 @@ def load_model(checkpoint_path: str, modified_ns: int, device_name: str):
     config = saved["configs"]["guitar"] if saved.get("stem") == "shared" else saved["config"]
     cfg = Config(**config)
     model = build_transcriber(saved.get("task", "pitched"), saved["variant"], cfg.pitches).to(device)
+    if saved.get("stem") == "shared":
+        model.pitch_offsets = {s: c["midi_min"] for s, c in saved["configs"].items()}
     model.load_state_dict(saved["model"])
     model.eval()
     return saved, model
@@ -102,7 +106,7 @@ def write_multitrack_midi(events_by_stem: dict[str, list[tuple[float, float, int
 
 
 def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
-                    stem: str | None = None) -> int:
+                    stem: str | None = None, *, mixture: Path | None = None) -> int:
     """Apply a pitched or percussion model to its corresponding stem."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     saved, model = load_model(str(checkpoint.resolve()), checkpoint.stat().st_mtime_ns,
@@ -122,6 +126,12 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         cfg = Config(**saved["config"])
         threshold = saved["threshold"]
     task = saved.get("task", "pitched")
+    if stem == "vocals" and mixture is not None and "vocal_floor_db" in saved:
+        db = relative_db(sf.read(audio_path, dtype="float32")[0],
+                         sf.read(mixture, dtype="float32")[0])
+        if reject_vocals(db, saved["vocal_floor_db"]):
+            write_midi([], midi_path, stem=stem)
+            return 0
     with torch.no_grad():
         audio = load_audio(audio_path, cfg)
         features = drum_features(audio, cfg, device) if task == "drums" else pitch_features(audio, cfg, device)
@@ -147,8 +157,9 @@ def main() -> None:
     parser.add_argument("--midi", type=Path, required=True)
     parser.add_argument("--stem", choices=TARGET_STEMS,
                         help="Required for a shared pitched checkpoint")
+    parser.add_argument("--mixture", type=Path, help="Original mix for the vocal level check")
     args = parser.parse_args()
-    count = transcribe_stem(args.audio, args.checkpoint, args.midi, args.stem)
+    count = transcribe_stem(args.audio, args.checkpoint, args.midi, args.stem, mixture=args.mixture)
     print(f"Wrote {count} notes to {args.midi}")
 
 
