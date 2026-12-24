@@ -2,6 +2,7 @@ import json
 import sys
 
 import numpy as np
+import pytest
 import soundfile as sf
 import torch
 
@@ -25,7 +26,8 @@ def test_shared_model_conditions_on_stem_and_supports_pitch_ranges():
     assert longer.shape == (1, 88, 270)
 
 
-def test_shared_training_resume_and_pipeline_checkpoint_selection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("combined", [False, True])
+def test_shared_training_resume_and_pipeline_checkpoint_selection(tmp_path, monkeypatch, combined):
     guitar_cache = tmp_path / "guitar"
     aux_cache = tmp_path / "aux"
     caches = {stem: guitar_cache if stem == "guitar" else aux_cache / stem
@@ -46,10 +48,17 @@ def test_shared_training_resume_and_pipeline_checkpoint_selection(tmp_path, monk
             np.savez(cache / f"{name}.npz", x=x, y=y, onset=onset,
                      events=np.array([[3 * cfg.frame_seconds, 10 * cfg.frame_seconds,
                                        cfg.midi_min]], dtype=np.float32))
+            if combined and stem in ("guitar", "piano") and split == "train":
+                (cache / "isolated").mkdir()
+                with np.load(cache / f"{name}.npz") as original:
+                    np.savez(cache / "isolated" / f"{name}.npz", x=x*2, y=y, onset=onset,
+                             events=original["events"])
         manifest = {"config": cfg.to_dict(), "feature_version": FEATURE_VERSION,
                     "stem": stem, "task": "pitched", "source": stem,
                     "counts": {split: 1 for split in ("train", "val", "test")},
                     "file_splits": splits}
+        if combined and stem in ("guitar", "piano"):
+            manifest["isolated_train"] = [f"train_{stem}"]
         (cache / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     output = tmp_path / "models"
     base = ["train_shared", "--guitar-cache", str(guitar_cache),
@@ -57,6 +66,9 @@ def test_shared_training_resume_and_pipeline_checkpoint_selection(tmp_path, monk
             "--variant", "shared_gated", "--epochs", "1", "--batch-size", "1",
             "--window-frames", "16", "--steps-per-stem", "1",
             "--checkpoint-every", "1"]
+    if combined:
+        base[base.index("--batch-size")+1] = "4"
+        base += ["--combined", "--patience", "5", "--validation-only"]
     monkeypatch.setattr(sys, "argv", base + ["--max-runtime-minutes", "0.000000001"])
     train_shared.main()
     resume = output / "shared_gated_last.pt"
@@ -65,6 +77,15 @@ def test_shared_training_resume_and_pipeline_checkpoint_selection(tmp_path, monk
     train_shared.main()
     saved = torch.load(output / "shared_gated.pt", weights_only=False)
     assert saved["stem"] == "shared"
+    if combined:
+        report = json.loads((output / "shared_gated.json").read_text())
+        assert report["combined"] and report["test"] is None
+        assert report["history"][0]["training_windows"] == {
+            s: dict(eligible=4, demucs=2, isolated=2) for s in ("guitar", "piano")}
+        monkeypatch.setattr(sys, "argv", [v for v in base if v != "--combined"] +
+                            ["--resume", str(resume)])
+        with pytest.raises(ValueError, match="differs"):
+            train_shared.main()
     assert set(saved["configs"]) == set(train_shared.STEMS)
     assert set(saved["thresholds"]) == set(train_shared.STEMS)
     assert json.loads((output / "shared_gated_status.json").read_text())["status"] == "complete"

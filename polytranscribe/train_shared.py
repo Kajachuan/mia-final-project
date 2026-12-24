@@ -45,13 +45,56 @@ def load_data(caches: dict[str, Path], batch_size: int, window_frames: int,
 
 
 def shared_cache_identity(manifests: dict, batch_size: int, window_frames: int,
-                          steps_per_stem: int, learning_rate: float) -> str:
+                          steps_per_stem: int, learning_rate: float, *, combined=False) -> str:
     fields = {"manifests": {stem: manifest_identity(manifests[stem]) for stem in STEMS},
               "sampling": "shuffled-vocal-pairs-v1",
               "vocal_evidence": manifests["vocals"].get("vocal_evidence"),
               "batch_size": batch_size, "window_frames": window_frames,
               "steps_per_stem": steps_per_stem, "learning_rate": learning_rate}
+    if combined:
+        fields["paired_half_v1"] = {s: manifests[s]["isolated_train"] for s in ("guitar", "piano")}
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def training_pairs(manifests, caches):
+    """Map training inputs to their aligned alternatives without modifying splits."""
+    pairs = {}
+    for stem in ("guitar", "piano"):
+        rows = manifests[stem].get("isolated_train", [])
+        if not rows or len(set(rows)) != len(rows):
+            raise ValueError(f"Missing or duplicate training pairs for {stem}")
+        for name in rows:
+            if (not name.startswith("train_") or Path(name).name != name or
+                    manifests[stem]["file_splits"].get(name) != "train"):
+                raise ValueError(f"Invalid training pair: {name}")
+            path = caches[stem] / f"{name}.npz"
+            pair = path.parent / "isolated" / path.name
+            if not pair.is_file():
+                raise FileNotFoundError(pair)
+            pairs[path] = pair
+    return pairs
+
+
+def paired_schedule(schedule, datasets, pairs, seed, epoch):
+    """Swap half of the eligible windows per instrument using an independent RNG."""
+    batches, counts = [], {}
+    eligible = {stem: [] for stem in ("guitar", "piano")}
+    for step, (stem, indices) in enumerate(schedule):
+        windows = [datasets[stem].windows[i] for i in indices]
+        batches.append((stem, windows))
+        if stem in eligible:
+            eligible[stem].extend((step, j) for j, (path, _) in enumerate(windows) if path in pairs)
+    for stem, positions in eligible.items():
+        if len(positions) < 2:
+            raise ValueError(f"Too few eligible windows for {stem} combined training")
+        chosen = random.Random(f"{seed}/{epoch}/{stem}").sample(positions, len(positions) // 2)
+        for step, j in chosen:
+            windows = batches[step][1]
+            path, start = windows[j]
+            windows[j] = (pairs[path], start)
+        total = sum(len(w) for s, w in batches if s == stem)
+        counts[stem] = dict(eligible=len(positions), isolated=len(chosen), demucs=total-len(chosen))
+    return batches, counts
 
 
 def training_schedule(datasets: dict, steps_per_stem: int, batch_size: int,
@@ -138,6 +181,8 @@ def main() -> None:
     parser.add_argument("--variant", choices=("shared_plain", "shared_gated"), required=True)
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--patience", type=int, default=0, help="0 trains all requested epochs")
+    parser.add_argument("--combined", action="store_true",
+                        help="Replace half the paired guitar and piano windows with aligned sources")
     parser.add_argument("--calibrate", action="store_true",
                         help="Tune note boundaries once on validation after epoch selection")
     parser.add_argument("--batch-size", type=int, default=4)
@@ -157,8 +202,10 @@ def main() -> None:
               for stem in STEMS}
     manifests, configs, splits, datasets = load_data(
         caches, args.batch_size, args.window_frames, args.epochs, args.learning_rate)
+    pairs = training_pairs(manifests, caches) if args.combined else {}
     cache_identity = shared_cache_identity(manifests, args.batch_size, args.window_frames,
-                                           args.steps_per_stem, args.learning_rate)
+                                           args.steps_per_stem, args.learning_rate,
+                                           combined=args.combined)
     seed = configs["guitar"].seed
     random.seed(seed)
     np.random.seed(seed)
@@ -227,6 +274,8 @@ def main() -> None:
             break
         schedule = list(training_schedule(datasets, args.steps_per_stem,
                                           args.batch_size, seed, epoch, evidence))
+        if args.combined:
+            schedule, counts = paired_schedule(schedule, datasets, pairs, seed, epoch)
         first_step = start_step if epoch == start_epoch else 0
         if first_step > len(schedule):
             raise ValueError("Resume step exceeds the epoch schedule")
@@ -235,7 +284,10 @@ def main() -> None:
         batches = loss_count if epoch == start_epoch else 0
         for step in range(first_step, len(schedule)):
             stem, indices = schedule[step]
-            examples = [datasets[stem][i] for i in indices]
+            if args.combined:
+                examples = [datasets[stem].load_window(*window) for window in indices]
+            else:
+                examples = [datasets[stem][i] for i in indices]
             x, y, onset, valid = (torch.stack([example[part] for example in examples]).to(device)
                                   for part in range(4))
             optimizer.zero_grad(set_to_none=True)
@@ -260,6 +312,8 @@ def main() -> None:
         row = {"epoch": epoch, "loss": running_loss / max(1, batches),
                "val_macro_note_f1": macro,
                "val_note_f1_by_stem": {stem: validation[stem]["note"]["f1"] for stem in STEMS}}
+        if args.combined:
+            row["training_windows"] = counts
         if evidence:
             row["vocal_false_notes_per_minute"] = validation["vocals"]["instrumental"]["false_notes_per_minute"]
             row["singing_note_f1"] = validation["vocals"]["singing_note"]["f1"]
@@ -296,7 +350,8 @@ def main() -> None:
     report = {"variant": args.variant, "best_epoch": best_checkpoint["epoch"],
               "validation_macro_note_f1": final_f1, "validation": validation,
               "selection_macro_note_f1": best, "calibration": calibration,
-              "stopped_early": len(history) < args.epochs,
+              "stopped_early": len(history) < args.epochs, "patience": args.patience,
+              "combined": args.combined,
               "decoders": best_checkpoint.get("decoders", {}),
               "test": scores, "history": history, "thresholds": best_checkpoint["thresholds"],
               "vocal_floor_db": floor}

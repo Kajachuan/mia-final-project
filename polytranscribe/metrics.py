@@ -38,9 +38,23 @@ def frame_scores_by_polyphony(pred: np.ndarray, target: np.ndarray,
     return {**frame_scores(pred[:, chosen], target[:, chosen]), "frames": int(chosen.sum())}
 
 
+def refine_release(row, left, right, threshold, release, min_frames, limit):
+    """Adjust only a weak tail. Never merge into the next active region."""
+    if release < threshold:
+        stop = min(len(row), right + limit)
+        while right < stop and release <= row[right] < threshold:
+            right += 1
+    elif release > threshold:
+        strong = np.flatnonzero(row[max(left, right-limit):right] >= release)
+        if strong.size:
+            right = max(left + min_frames, max(left, right-limit) + int(strong[-1]) + 1)
+    return right
+
+
 def decode_notes(note_prob: np.ndarray, onset_prob: np.ndarray, cfg: Config,
                  threshold: float = 0.5, onset_threshold: float = 0.5,
-                 min_duration: float = 0.07, fill_gap: float = 0.035) -> list[tuple[float, float, int]]:
+                 min_duration: float = 0.07, fill_gap: float = 0.035,
+                 release_threshold: float | None = None) -> list[tuple[float, float, int]]:
     """Decode overlapping pitches independently; onset peaks can split a repeated note."""
     events = []
     max_gap = round(fill_gap / cfg.frame_seconds)
@@ -65,6 +79,10 @@ def decode_notes(note_prob: np.ndarray, onset_prob: np.ndarray, cfg: Config,
             boundaries = [int(start), *splits, int(end)]
             for left, right in zip(boundaries, boundaries[1:]):
                 if right - left >= min_frames:
+                    if release_threshold is not None and right == end:
+                        right = refine_release(note_prob[pitch_index], left, right, threshold,
+                                               release_threshold, min_frames,
+                                               int(.15 / cfg.frame_seconds))
                     events.append((left * cfg.frame_seconds, right * cfg.frame_seconds,
                                    pitch_index + cfg.midi_min))
     return sorted(events)

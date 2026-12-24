@@ -71,7 +71,9 @@ class WindowDataset(Dataset):
         return len(self.windows)
 
     def __getitem__(self, index: int):
-        path, start = self.windows[index]
+        return self.load_window(*self.windows[index])
+
+    def load_window(self, path: Path, start: int):
         x, y, onset, _ = read_cache(path)
         stop = start + self.cfg.window_frames
         def window(array):

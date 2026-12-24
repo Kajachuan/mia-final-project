@@ -23,6 +23,7 @@ from .prepare_five import (VOCAL_SPLIT, cache_example, slakh_splits, vocadito_no
                            vocal_files, vocal_split)
 from .separate import MODEL, separate_waveform
 from .slakh import source_dir, track_dirs
+from .sources import bass_crop_audit, isolated
 from .stems import PITCH_RANGES, TARGET_STEMS, config_for_stem
 from .vocals import relative_db
 
@@ -141,8 +142,12 @@ def bass_audit(counts: Counter) -> dict:
             "above": sum(n for p, n in counts.items() if p > high)}
 
 
-def make_spec(slakh_root: Path, max_tracks: int, seconds: float) -> dict:
-    return {"schema": MIX_SCHEMA, "feature_version": FEATURE_VERSION,
+PAIRED_STEMS = ("guitar", "piano")
+
+
+def make_spec(slakh_root: Path, max_tracks: int, seconds: float, *, combined=False) -> dict:
+    return {**({"paired_training": list(PAIRED_STEMS)} if combined else {}),
+            "schema": MIX_SCHEMA, "feature_version": FEATURE_VERSION,
             "pitch_ranges": {stem: list(bounds) for stem, bounds in PITCH_RANGES.items()},
             "vocal_negatives": "Slakh Demucs estimates",
             "separator": MODEL, "slakh_root": str(slakh_root.resolve()),
@@ -186,12 +191,40 @@ def mix_vocal(vocal_path: Path, accompaniment_path: Path,
     return np.repeat(mixture[:, None], 2, axis=1)
 
 
+def cache_pair(track, metadata, stem, bounds, events, target, previous, device):
+    """Cache a second input for an existing training crop, never a second example."""
+    if not target.stem.startswith("train_") or stem not in PAIRED_STEMS:
+        raise ValueError("Only training guitar/piano crops can be paired")
+    with np.load(target) as data:
+        if not len(data["events"]):
+            return False
+        labels = {key: data[key] for key in ("events", "onset", "y")}
+    pair = target.parent / "isolated" / target.name
+    prior = previous.parent / "isolated" / previous.name if previous else None
+    if not reuse_cache(pair, prior, stem=stem):
+        signal = isolated(track, metadata, stem, *bounds)
+        if signal is None:
+            return False
+        mono = estimated_audio(torch.from_numpy(signal[None]), bounds[2],
+                               config_for_stem(stem).sample_rate)
+        atomic_cache(mono, events, stem, pair, device)
+    with np.load(pair) as data:
+        if data["y"].shape != labels["y"].shape:
+            return False
+        if not all(np.array_equal(data[key], label) for key, label in labels.items()):
+            raise ValueError(f"Isolated crop differs from Demucs labels: {target}")
+        x = data["x"]
+        if not np.isfinite(x).all() or not x.any():
+            return False
+    return True
+
+
 def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int,
             seconds: float, resume_root: Path | None = None,
             separator=None, device: torch.device | None = None,
-            max_runtime_minutes: float = 0) -> dict:
+            max_runtime_minutes: float = 0, *, combined: bool = False) -> dict:
     """Build all five caches, reusing completed examples from an earlier run."""
-    spec = make_spec(slakh_root, max_tracks, seconds)
+    spec = make_spec(slakh_root, max_tracks, seconds, combined=combined)
     output.mkdir(parents=True, exist_ok=True)
     spec_path = output / "mix_spec.json"
     if spec_path.exists() and not compatible_spec(output, spec):
@@ -236,6 +269,8 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
                  for stem in TARGET_STEMS}
     vocal_evidence = {}
     bass_counts = {split: Counter() for split in grouped}
+    paired = {stem: [] for stem in PAIRED_STEMS}
+    bass_sources = {}
 
     def register_vocal(path, instrumental):
         with np.load(path) as archive:
@@ -274,6 +309,15 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
                       if stem == "vocals" else None)
                 manifests[stem]["out_of_range_notes"] += atomic_cache(
                     audio, references[stem], stem, targets[stem], device, vocal_db=db)
+        if combined and split == "train":
+            bounds = (start_frame, frames, rate)
+            for stem in PAIRED_STEMS:
+                if cache_pair(track, metadata, stem, bounds, references[stem],
+                              targets[stem], previous[stem], device):
+                    paired[stem].append(name)
+            if any(not 28 <= p <= 67 for _, _, p in references["bass"]):
+                signal = isolated(track, metadata, "bass", *bounds)
+                bass_sources[name] = bass_crop_audit(signal, rate, references["bass"])
         register_vocal(targets["vocals"], True)
         for stem, path in targets.items():
             if stem not in pending:
@@ -345,7 +389,14 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
                               if stem == "vocals" else "Slakh2100-redux official split")}
         if stem == "vocals":
             complete["vocal_evidence"] = vocal_evidence
+        if combined and stem in paired:
+            if not paired[stem]:
+                raise ValueError(f"Missing isolated training pairs for {stem}")
+            complete["isolated_train"] = sorted(paired[stem])
+            print(stem, "paired training excerpts", len(paired[stem]), flush=True)
         if stem == "bass":
+            if combined:
+                complete["training_octave_audit"] = bass_sources
             complete["range_audit"] = {split: bass_audit(counts)
                                        for split, counts in bass_counts.items()}
             print("Bass coverage", {s: complete["range_audit"][s] for s in ("train", "val")},
@@ -368,6 +419,8 @@ def main() -> None:
                         help="Previous output with compatible mix_spec.json and partial NPZ files")
     parser.add_argument("--max-slakh-tracks", type=int, default=100)
     parser.add_argument("--seconds", type=float, default=20.0)
+    parser.add_argument("--combined", action="store_true",
+                        help="Cache aligned isolated guitar and piano inputs on train only")
     parser.add_argument("--max-runtime-minutes", type=float, default=0,
                         help="Pause at an example boundary before the Kaggle session limit")
     args = parser.parse_args()
@@ -376,7 +429,7 @@ def main() -> None:
         parser.error("Select at least three Slakh tracks and a positive crop length")
     prepare(args.slakh_root, args.vocadito_root, args.output,
             args.max_slakh_tracks, args.seconds, args.resume_root,
-            max_runtime_minutes=args.max_runtime_minutes)
+            max_runtime_minutes=args.max_runtime_minutes, combined=args.combined)
 
 
 if __name__ == "__main__":

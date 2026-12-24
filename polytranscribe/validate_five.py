@@ -14,58 +14,16 @@ from .config import Config
 from .data import frame_targets
 from .eval_slakh import audio_file
 from .features import FEATURE_VERSION, pitch_features
+from .metrics import decode_notes, matched_notes
 from .model import build_transcriber, predict_in_chunks
 from .prepare_five import vocal_files, vocal_split
 from .prepare_mixtures import (estimated_audio, excerpt_bounds, instrumental_events,
                                mix_vocal, clip_events)
 from .separate import MODEL, separate_waveform
-from .slakh import source_dir
+from .sources import bass_crop_audit, isolated
 from .train import predictions, split_files, summarize
 from .train_shared import score_stem
 from .vocals import relative_db
-
-
-def isolated(track, meta, stem, start, frames, rate):
-    """Sum exactly the sources used for this instrument at the mixed crop's offset."""
-    directory = source_dir(track, meta.get("audio_dir", "stems"))
-    signal = np.zeros(frames, np.float32)
-    found = False
-    for key, row in meta["stems"].items():
-        if str(row.get("inst_class", "")).lower() != stem or row.get("is_drum", False):
-            continue
-        try:
-            path = audio_file(directory / key)
-        except FileNotFoundError:
-            return None  # Exclude partial source groups from both arms.
-        with sf.SoundFile(path) as src:
-            if src.samplerate != rate:
-                return None
-            if start < len(src):
-                src.seek(start)
-                samples = src.read(frames, dtype="float32", always_2d=True).mean(axis=1)
-                signal[:len(samples)] += samples
-        found = True
-    return signal if found and np.any(signal) else None
-
-
-def bass_alignment(audio, rate, events):
-    """Spectral peak nearest a labelled fundamental or its octave in isolated notes.
-
-    A loud harmonic need not be the fundamental. Report evidence, never relabel.
-    """
-    votes = {"-12": 0, "0": 0, "+12": 0}
-    for start, stop, pitch in events:
-        if stop - start < .18 or sum(a < stop and b > start for a, b, _ in events) != 1:
-            continue
-        part = audio[round((start + .03) * rate):round(min(stop, start + .53) * rate)]
-        if len(part) < 2 or np.max(np.abs(part)) < 1e-5:
-            continue
-        spec = np.abs(np.fft.rfft(part * np.hanning(len(part)), n=rate))
-        f0 = 440 * 2 ** ((pitch - 69) / 12)
-        strengths = [spec[max(1, round(f*.97)-2):round(f*1.03)+3].max()
-                     for f in (f0/2, f0, 2*f0)]
-        votes[("-12", "0", "+12")[int(np.argmax(strengths))]] += 1
-    return votes
 
 
 def from_audio(signal, rate, cfg, stem, model, device, reference):
@@ -81,6 +39,7 @@ def paired(root, stem, files, outputs, cfg, model, device, seconds):
     """Use the cached labels for both arms. Check crop identity before pairing."""
     estimates, clean, tracks, skipped = [], [], [], {}
     votes = {"-12": 0, "0": 0, "+12": 0}
+    bass_audit = {}
     for file, output in zip(files, outputs, strict=True):
         name = file.stem.removeprefix("val_")
         if not output[3]:
@@ -94,22 +53,25 @@ def paired(root, stem, files, outputs, cfg, model, device, seconds):
         if len(ref) != len(output[3]) or not np.allclose(ref, output[3], atol=1e-5, rtol=0):
             raise ValueError(f"Mismatched validation excerpt: {file.name}")
         signal = isolated(track, meta, stem, start, frames, rate)
+        if stem == "bass":
+            bass_audit[name] = bass_crop_audit(signal, rate, events)
         if signal is None:
             skipped[name] = "incomplete or silent source"
             continue
-        if stem == "bass":
-            for shift, count in bass_alignment(signal, rate, events).items():
-                votes[shift] += count
         note, onset, _, ref = from_audio(signal, rate, cfg, stem, model, device, output[3])
         if note.shape != output[2].shape:
             skipped[name] = "different frame count"
             continue
+        if stem == "bass":
+            for shift, count in bass_audit[name]["votes"].items():
+                votes[shift] += count
         clean.append((note, onset, output[2], ref))
         estimates.append(output)
         tracks.append(name)
     info = {"tracks": tracks, "skipped": skipped}
     if stem == "bass":
         info["dominant_octave_votes"] = votes
+        info["octave_audit_by_track"] = bass_audit
     return estimates, clean, info
 
 
@@ -142,7 +104,16 @@ def quiet_voices(root, vocal_root, model, cfg, device, weights, val_files, backi
 def bass_tails(outputs, cfg, threshold, decoder):
     """Score pitches beyond the old range without changing the reference population."""
     tails = []
+    octave_matches = {"-12": 0, "+12": 0}
     for note, onset, target, events in outputs:
+        estimated = decode_notes(note, onset, cfg, threshold=threshold, **decoder)
+        exact = matched_notes(estimated, events, offset_ratio=None)
+        ref_used, est_used = {i for i, _ in exact}, {j for _, j in exact}
+        remaining = [e for j, e in enumerate(estimated) if j not in est_used]
+        for shift in (-12, 12):
+            shifted = [(a, b, p + shift) for i, (a, b, p) in enumerate(events)
+                       if i not in ref_used and not 28 <= p <= 67]
+            octave_matches[f"{shift:+d}"] += len(matched_notes(remaining, shifted, offset_ratio=None))
         masked = note.copy()
         masked[28-cfg.midi_min:68-cfg.midi_min] = 0
         labels = target.copy()
@@ -151,6 +122,7 @@ def bass_tails(outputs, cfg, threshold, decoder):
     counts = summarize(tails, threshold, cfg, decoder=decoder)["note"]
     return {"reference_notes": counts["tp"] + counts["fn"],
             "predictions": counts["tp"] + counts["fp"],
+            "correct": counts["tp"], "unmatched_onsets_at_octave": octave_matches,
             "f1": counts["f1"] if counts["tp"] + counts["fn"] else None}
 
 

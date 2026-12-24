@@ -26,7 +26,8 @@ def endings(outputs, cfg, threshold, decoder):
             "mean_absolute_ms": float(np.mean(np.abs(errors))) if errors else None}
 
 
-def tune(outputs, files, cfg, threshold, evidence=None, floor=None, decoder=None):
+def tune(outputs, files, cfg, threshold, evidence=None, floor=None, decoder=None, *,
+         tune_release=False):
     """One coordinate sweep. Keep the original on ties and guard vocal sensitivity."""
     current = dict(threshold=threshold, onset_threshold=.5, min_duration=.07, fill_gap=.035)
     current.update(decoder or {})
@@ -56,11 +57,19 @@ def tune(outputs, files, cfg, threshold, evidence=None, floor=None, decoder=None
                 continue
             if row["note_f1"] > best["note_f1"]:
                 current, best = candidate, row
+    before_release = best
+    if tune_release:
+        # Keep all attacks fixed and require an improvement in complete notes.
+        for value in (.2, .35, .5, .65, .8, .9):
+            candidate = {**current, "release_threshold": value}
+            row = measure(candidate)
+            if row["note_f1"] > best["note_f1"]:
+                current, best = candidate, row
     selected = current.pop("threshold")
     accepted = [o for o, f in zip(outputs, files, strict=True)
                 if not evidence or not reject_vocals(evidence[f.stem]["db"], floor)]
     return selected, current, {
-        "baseline": baseline, "selected": best, "sweep": sweep,
+        "baseline": baseline, "before_release": before_release, "selected": best, "sweep": sweep,
         "endings_before": endings(accepted, cfg, threshold, decoder or {}),
         "endings_after": endings(accepted, cfg, selected, current)}
 
@@ -76,7 +85,7 @@ def calibrate(model, saved, splits, device, evidence=None):
         thresholds[stem], decoders[stem], reports[stem] = tune(
             outputs, files, Config(**config), saved["thresholds"][stem],
             evidence if stem == "vocals" else None, saved.get("vocal_floor_db"),
-            saved.get("decoders", {}).get(stem))
+            saved.get("decoders", {}).get(stem), tune_release=stem in ("guitar", "piano"))
         row = reports[stem]
         print("Decoder", stem, "before", row["baseline"], "after", row["selected"],
               "end errors", row["endings_after"], flush=True)

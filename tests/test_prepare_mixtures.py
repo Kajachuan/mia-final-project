@@ -90,6 +90,18 @@ def test_mixture_cache_uses_demucs_estimates_and_can_resume(tmp_path, monkeypatc
                              separator=FakeSeparator(), device=torch.device("cpu"))
     assert json.loads((paused / "mix_status.json").read_text())["status"] == "complete"
 
+    mixed = tmp_path / "combined"
+    monkeypatch.setattr(prepare_five, "pitch_features", lambda *a: fake_pitch(*a) + 1)
+    prepare_mixtures.prepare(slakh, vocals, mixed, 0, .3, separator=FakeSeparator(),
+                             device=torch.device("cpu"), combined=True)
+    assert not prepare_mixtures.compatible_spec(mixed, prepare_mixtures.make_spec(slakh, 0, .3))
+    for stem in ("guitar", "piano"):
+        manifest = json.loads((mixed / stem / "manifest.json").read_text())
+        assert manifest["isolated_train"] == ["train_Track_train"]
+        assert [p.name for p in (mixed/stem/"isolated").iterdir()] == ["train_Track_train.npz"]
+    assert not (mixed/"bass"/"isolated").exists()
+    monkeypatch.setattr(prepare_five, "pitch_features", fake_pitch)
+
     # Exercise the diagnostics with the same cache, including old checkpoint defaults.
     monkeypatch.setattr(validate_five, "pitch_features", fake_pitch)
     monkeypatch.setattr(validate_five, "separate_waveform", fake_separate)
