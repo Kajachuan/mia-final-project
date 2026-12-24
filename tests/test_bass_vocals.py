@@ -19,7 +19,7 @@ def test_bass_targets_and_old_cache_rejection(tmp_path, monkeypatch):
     cfg = config_for_stem("bass")
     monkeypatch.setattr(prepare_five, "pitch_features",
                         lambda *args: np.zeros((10, cfg.pitches, 25)))
-    pitches = [15, 16, 23, 28, 67, 72, 84, 85]
+    pitches = [15, 16, 23, 28, 67, 72, 84, 85, 88, 89]
     path = tmp_path / "bass.npz"
     omitted = prepare_five.cache_example(torch.zeros(32), [(0, .15, p) for p in pitches],
                                          "bass", path, torch.device("cpu"))
@@ -27,8 +27,8 @@ def test_bass_targets_and_old_cache_rejection(tmp_path, monkeypatch):
     with np.load(path) as a:
         assert a["events"][:, 2].tolist() == pitches[1:-1]
         assert (np.where(a["y"][:, 1])[0] + cfg.midi_min).tolist() == pitches[1:-1]
-    assert bass_audit(Counter(pitches)) == dict(events=8, min=15, max=85,
-                                               recovered=4, below=1, above=1)
+    assert bass_audit(Counter(pitches)) == dict(events=10, min=15, max=89,
+                                               recovered=6, below=1, above=1)
     np.savez(path, x=np.zeros((10, 40, 2)), y=np.zeros((40, 2)),
              onset=np.zeros((40, 2)), events=np.empty((0, 3)))
     assert not reuse_cache(path, None, stem="bass")

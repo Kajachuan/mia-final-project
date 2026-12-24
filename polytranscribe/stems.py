@@ -8,8 +8,8 @@ from .config import Config
 TARGET_STEMS = ("vocals", "drums", "bass", "guitar", "piano")
 PITCH_RANGES = {
     "vocals": (36, 88),
-    # Include extended low strings, synth bass down to ~21 Hz and high fills.
-    "bass": (16, 84),
+    # Cover extended low strings and the training annotations up to MIDI 88.
+    "bass": (16, 88),
     "guitar": (40, 82),
     "piano": (21, 108),
 }
