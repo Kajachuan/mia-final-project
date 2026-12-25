@@ -36,6 +36,16 @@ En los informes de los modelos compartidos, `validation.vocals.note` incluye los
 
 Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggle/piloto_cinco_pistas.ipynb). Usa 20 piezas, 40 voces y una época. Evalúa solo en validación y reserva la prueba para la corrida definitiva. El [informe de revisión](docs/Revision_entrenamiento.md) detalla las pruebas locales y los cambios en las etiquetas y las particiones. Generá cachés nuevas y usá estados de entrenamiento del formato 3 para reanudar.
 
+### Slakh completo con y sin compuerta
+
+El [diagnóstico sin compuerta de 500 temas](kaggle/diagnostico_plain_500x20.ipynb) evalúa los pesos ya calibrados de la corrida combinada. Para entrenar desde cero importá [entrenamiento_slakh_completo.ipynb](kaggle/entrenamiento_slakh_completo.ipynb) en Kaggle con GPU e Internet. Adjuntá [Slakh2100](https://www.kaggle.com/datasets/alonhaviv/slakh2100) y la [salida de 100 temas](https://www.kaggle.com/code/kajachuan/notebook2a75344114/output?scriptVersionId=387503303) que contiene Vocadito. La [salida combinada de 500 temas](https://www.kaggle.com/code/kajachuan/mia-combinado-500x20/output?scriptVersionId=387656212) permite reutilizar los recortes instrumentales compatibles. Las mezclas con canto se vuelven a generar.
+
+Cada uno de los 1.710 temas aporta hasta 20 segundos. Se usan 1.289 para entrenar y 270 para validar. Los 151 de prueba quedan reservados. Vocadito mantiene 32, 4 y 4 grabaciones respectivamente. Ambas variantes reciben los mismos lotes y la misma combinación de pistas de Demucs y aisladas. La primera GPU disponible al terminar una variante se ocupa de batería. Con una sola GPU se ejecutan los tres trabajos en serie.
+
+Se permiten entre 15 y 20 épocas, con una paciencia de cinco desde el mejor F1 de validación. En `runs_five/`, `comparacion_mismas_epocas.json` compara las variantes antes de calibrar hasta la última época que ambas completaron. Cada diagnóstico conserva los paneles de 10 y 50 instrumentales con las cuatro voces, separa los 220 instrumentales adicionales y evalúa la validación completa. Se informa por separado el bajo fuera de MIDI 28–67, la voz atenuada y el efecto de la separación.
+
+La sesión tiene un presupuesto de 660 minutos. Consultá `estado.json` al terminar. Si indica `complete: false`, adjuntá esa salida en otra sesión y definí `PREVIOUS_OUTPUT` con su ruta. Mantené la misma revisión y configuración. Se guarda el avance cada 100 lotes y al final de cada época. Para inferencia, agregá `--shared-variant shared_plain` o `--shared-variant shared_gated` al comando de `polytranscribe.pipeline`. Si están ambos pesos y omitís la opción, se usa la variante con compuerta.
+
 ### Entrenamiento combinado con 500 canciones y hasta 20 épocas
 
 Importá [entrenamiento_combinado_500x20.ipynb](kaggle/entrenamiento_combinado_500x20.ipynb) en un notebook privado con GPU, Internet, Slakh2100 y la [salida 100 × 10](https://www.kaggle.com/code/kajachuan/notebook2a75344114/output?scriptVersionId=387503303) para reutilizar Vocadito. Conserva los recortes, las particiones 400/50/50, la semilla y los 700 lotes por instrumento de la [primera corrida de 500 temas](https://www.kaggle.com/code/kajachuan/mia-transcripcion-500x20/output?scriptVersionId=387539847). Los modelos arrancan desde cero. Cada modelo conserva su mejor época y se detiene tras cinco épocas consecutivas sin mejorar el F1 de validación o al llegar a 20.
@@ -58,7 +68,7 @@ Para continuar una sesión interrumpida, adjuntá también la salida parcial com
 
 Usá [entrenamiento_100x10.ipynb](kaggle/entrenamiento_100x10.ipynb) con GPU, Internet y Slakh2100 adjunto. La revisión fijada entrena desde cero con 80 temas, valida con 10 y reserva otros 10 para prueba. Toma un recorte de hasta 20 segundos por tema y 40 grabaciones de Vocadito. Las dos variantes compartidas usan 140 lotes de cuatro ventanas por instrumento y época. Batería recorre sus ventanas una vez por época. Los informes se guardan en `runs_five/`. El control vocal del piloto cuenta las falsas notas sobre el mismo fragmento instrumental de validación. Solo se pueden reanudar salidas de esta configuración y de la caché v4.
 
-### Entrenamiento completo
+### Entrenamiento configurable de cinco pistas
 
 1. Adjuntar [Slakh2100](https://www.kaggle.com/datasets/alonhaviv/slakh2100) como **Add Input** y abrir [train_five_stems.ipynb](kaggle/train_five_stems.ipynb). El notebook busca `/kaggle/input/datasets/alonhaviv/slakh2100/slakh2100_flac_redux`, con alternativa para el montaje corto. GuitarSet es opcional para el benchmark externo.
 2. `AUTO_DOWNLOAD_VOCADITO = True` descarga Vocadito v3 (58 MB) desde Zenodo, verifica MD5 y lo extrae. Si ya está adjuntado, indicar `VOCADITO_ROOT`. Ajustar `MAX_SLAKH_TRACKS` y `MIX_SECONDS` según el tiempo disponible; `0` en el primer parámetro procesa todos los temas.
