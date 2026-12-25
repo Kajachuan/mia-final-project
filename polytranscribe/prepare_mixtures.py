@@ -222,7 +222,8 @@ def cache_pair(track, metadata, stem, bounds, events, target, previous, device):
 def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int,
             seconds: float, resume_root: Path | None = None,
             separator=None, device: torch.device | None = None,
-            max_runtime_minutes: float = 0, *, combined: bool = False) -> dict:
+            max_runtime_minutes: float = 0, *, combined: bool = False,
+            slakh_cache: Path | None = None) -> dict:
     """Build all five caches, reusing completed examples from an earlier run."""
     spec = make_spec(slakh_root, max_tracks, seconds, combined=combined)
     output.mkdir(parents=True, exist_ok=True)
@@ -231,6 +232,13 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
         raise ValueError("Existing mixed cache has different inputs; choose a new output directory")
     if resume_root and not compatible_spec(resume_root, spec):
         raise ValueError("Previous mixed cache was built from different inputs")
+    if slakh_cache is not None:
+        # Only instrumental crops depend solely on their split-prefixed track ID.
+        # Rebuild Vocadito, whose backing pool can change with the split sizes.
+        if (resume_root or max_tracks != 0 or not combined or
+                not compatible_spec(slakh_cache, {**spec, "max_slakh_tracks": 500})):
+            raise ValueError("Expected the matching 500-track combined cache for a fresh full run")
+    instrumental_cache = resume_root or slakh_cache
     temporary_spec = output / "mix_spec.partial.json"
     temporary_spec.write_text(json.dumps(spec, indent=2), encoding="utf-8")
     temporary_spec.replace(spec_path)
@@ -277,6 +285,7 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
             vocal_evidence[path.stem] = {"instrumental": instrumental,
                                          "db": float(archive["vocal_db"].item())}
 
+    reused = 0
     write_status("in_progress", "slakh", 0, len(splits))
     for number, (track, split) in enumerate(sorted(splits.items()), 1):
         metadata = yaml.safe_load((track / "metadata.yaml").read_text(encoding="utf-8"))
@@ -286,10 +295,11 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
             raise FileNotFoundError(f"Missing mixture in {track}")
         name = f"{split}_{track.name}"
         targets = {stem: output / stem / f"{name}.npz" for stem in TARGET_STEMS}
-        previous = {stem: resume_root / stem / f"{name}.npz" if resume_root else None
+        previous = {stem: instrumental_cache / stem / f"{name}.npz" if instrumental_cache else None
                     for stem in targets}
         pending = [stem for stem in targets
                    if not reuse_cache(targets[stem], previous[stem], stem=stem)]
+        reused += int(not pending)
         start_frame, frames, rate = excerpt_bounds(mix_path, seconds, name)
         start, duration = start_frame / rate, frames / rate
         references = {stem: clip_events(instrumental_events(track, metadata, stem), start,
@@ -333,6 +343,7 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
         if time_exhausted():
             write_status("paused", "slakh", number, len(splits))
             return manifests
+    print(f"Reused all five Demucs estimates for {reused}/{len(splits)} Slakh tracks", flush=True)
     write_status("in_progress", "vocadito", 0, len(audios))
     for number, vocal_path in enumerate(audios, 1):
         index = int(vocal_path.stem.split("_")[1])
@@ -417,6 +428,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--resume-root", type=Path,
                         help="Previous output with compatible mix_spec.json and partial NPZ files")
+    parser.add_argument("--slakh-cache", type=Path,
+                        help="Reuse matching Slakh crops from the combined 500-track experiment")
     parser.add_argument("--max-slakh-tracks", type=int, default=100)
     parser.add_argument("--seconds", type=float, default=20.0)
     parser.add_argument("--combined", action="store_true",
@@ -429,7 +442,8 @@ def main() -> None:
         parser.error("Select at least three Slakh tracks and a positive crop length")
     prepare(args.slakh_root, args.vocadito_root, args.output,
             args.max_slakh_tracks, args.seconds, args.resume_root,
-            max_runtime_minutes=args.max_runtime_minutes, combined=args.combined)
+            max_runtime_minutes=args.max_runtime_minutes, combined=args.combined,
+            slakh_cache=args.slakh_cache)
 
 
 if __name__ == "__main__":

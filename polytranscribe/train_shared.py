@@ -181,6 +181,7 @@ def main() -> None:
     parser.add_argument("--variant", choices=("shared_plain", "shared_gated"), required=True)
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--patience", type=int, default=0, help="0 trains all requested epochs")
+    parser.add_argument("--min-epochs", type=int, default=0)
     parser.add_argument("--combined", action="store_true",
                         help="Replace half the paired guitar and piano windows with aligned sources")
     parser.add_argument("--calibrate", action="store_true",
@@ -194,7 +195,8 @@ def main() -> None:
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--validation-only", action="store_true", help="Keep the test split sealed")
     args = parser.parse_args()
-    if (args.epochs < 1 or args.patience < 0 or args.batch_size < 1 or args.window_frames < 16
+    if (args.epochs < 1 or not 0 <= args.min_epochs <= args.epochs or args.patience < 0
+            or args.batch_size < 1 or args.window_frames < 16
             or args.steps_per_stem < 1 or args.learning_rate <= 0
             or args.checkpoint_every < 1 or args.max_runtime_minutes < 0):
         parser.error("Training sizes and learning rate must be positive")
@@ -269,7 +271,7 @@ def main() -> None:
     if start_epoch > args.epochs and best_checkpoint is not None:
         save_progress(start_epoch, start_step, loss_sum, loss_count)
     for epoch in range(start_epoch, args.epochs + 1):
-        if should_stop(history, args.patience, "val_macro_note_f1"):
+        if should_stop(history, args.patience, "val_macro_note_f1", args.min_epochs):
             save_progress(epoch, 0, 0.0, 0)
             break
         schedule = list(training_schedule(datasets, args.steps_per_stem,
@@ -351,7 +353,7 @@ def main() -> None:
               "validation_macro_note_f1": final_f1, "validation": validation,
               "selection_macro_note_f1": best, "calibration": calibration,
               "stopped_early": len(history) < args.epochs, "patience": args.patience,
-              "combined": args.combined,
+              "combined": args.combined, "min_epochs": args.min_epochs,
               "decoders": best_checkpoint.get("decoders", {}),
               "test": scores, "history": history, "thresholds": best_checkpoint["thresholds"],
               "vocal_floor_db": floor}

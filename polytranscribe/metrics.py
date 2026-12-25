@@ -59,7 +59,9 @@ def decode_notes(note_prob: np.ndarray, onset_prob: np.ndarray, cfg: Config,
     events = []
     max_gap = round(fill_gap / cfg.frame_seconds)
     min_frames = max(1, round(min_duration / cfg.frame_seconds))
-    for pitch_index in range(note_prob.shape[0]):
+    # The enlarged validation split decodes every clip at multiple thresholds.
+    # Avoid scanning gaps and attacks on pitches with no candidate frames.
+    for pitch_index in np.flatnonzero((note_prob >= threshold).any(axis=1)).tolist():
         active = note_prob[pitch_index] >= threshold
         # Close only short interior gaps.
         false = np.flatnonzero(np.diff(np.r_[False, ~active, False].astype(int)))

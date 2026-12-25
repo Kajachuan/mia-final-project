@@ -157,6 +157,22 @@ def extra_bass(root, files, cfg, model, device, threshold, decoder, seconds):
     return {"crops": crops, **bass_tails(outputs, cfg, threshold, decoder)}
 
 
+def score_panels(outputs, files, cfg, **kwargs):
+    """Fixed historical panels include the four singing clips; the new subset is Slakh only."""
+    names = sorted(p.stem for p in files if p.stem.startswith("val_Track"))
+    groups = {}
+    for name, tracks in (("original_panel", names[:10]), ("panel_500", names[:50]),
+                         ("additional_slakh", names[50:])):
+        chosen = set(tracks)
+        sub = [(o, p) for o, p in zip(outputs, files, strict=True)
+               if p.stem in chosen or (name != "additional_slakh" and
+                                       p.stem.startswith("val_vocadito_"))]
+        if sub:
+            samples, paths = zip(*sub)
+            groups[name] = score_stem(samples, paths, cfg, **kwargs)[1]
+    return groups
+
+
 def run(slakh, vocals, cache, checkpoint, output, retune=False):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
@@ -184,16 +200,23 @@ def run(slakh, vocals, cache, checkpoint, output, retune=False):
         kwargs = dict(evidence=vocal, floor=saved.get("vocal_floor_db"),
                       threshold=threshold, decoder=decoder)
         report["validation"][stem] = score_stem(outputs, files, cfg, **kwargs)[1]
-        panel = sorted({p.stem for p in files if p.stem.startswith("val_Track")})[:10]
-        sub = [(o, p) for o, p in zip(outputs, files, strict=True)
-               if p.stem in panel or p.stem.startswith("val_vocadito_")]
-        if sub:
-            original, paths = zip(*sub)
-            report["original_panel"][stem] = score_stem(original, paths, cfg, **kwargs)[1]
+        for panel, scores in score_panels(outputs, files, cfg, **kwargs).items():
+            report.setdefault(panel, {})[stem] = scores
         if stem == "vocals":
             continue
         if stem == "bass":
             report["bass_outside_28_67"] = bass_tails(outputs, cfg, threshold, decoder)
+            # A good aggregate can hide failure on the few clips with rare notes.
+            # Include predictions on clips with no rare reference in each denominator.
+            report["bass_by_panel"] = {}
+            for name, subset, paths in (("panel_500", outputs[:50], files[:50]),
+                                        ("additional_slakh", outputs[50:], files[50:])):
+                if subset:
+                    rare_tracks = [path.stem for path, sample in zip(paths, subset, strict=True)
+                                   if any(not 28 <= pitch <= 67 for _, _, pitch in sample[3])]
+                    report["bass_by_panel"][name] = {
+                        "tracks_with_reference": rare_tracks,
+                        **bass_tails(subset, cfg, threshold, decoder)}
             if not retune:
                 report["bass_stress"] = extra_bass(slakh, files, cfg, model, device,
                                                    threshold, decoder, spec["seconds"])

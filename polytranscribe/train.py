@@ -27,9 +27,9 @@ CHECKPOINT_FORMAT = 3
 THRESHOLDS = (0.25, 0.35, 0.45, 0.55, 0.65, 0.70, 0.75, 0.80)
 
 
-def should_stop(history, patience, metric):
-    """Count epochs since the first best score, also after a resume."""
-    if not patience or not history:
+def should_stop(history, patience, metric, min_epochs=0):
+    """Count from the first best score, but guarantee a common minimum budget."""
+    if not patience or not history or history[-1]["epoch"] < min_epochs:
         return False
     best = max(history, key=lambda row: row[metric])
     return history[-1]["epoch"] - best["epoch"] >= patience
@@ -176,6 +176,7 @@ def main() -> None:
                         choices=("baseline", "gated", "advanced_plain", "advanced_gated", "advanced"))
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--patience", type=int, default=0, help="0 trains all requested epochs")
+    parser.add_argument("--min-epochs", type=int, default=0)
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--window-frames", type=int)
     parser.add_argument("--resume", type=Path, help="Previous *_last.pt, including from /kaggle/input")
@@ -184,7 +185,8 @@ def main() -> None:
     parser.add_argument("--max-runtime-minutes", type=float, default=0,
                         help="Stop cleanly at a batch boundary before a session limit; 0 disables")
     args = parser.parse_args()
-    if (args.epochs < 1 or args.patience < 0 or (args.batch_size is not None and args.batch_size < 1)
+    if (args.epochs < 1 or not 0 <= args.min_epochs <= args.epochs or args.patience < 0
+            or (args.batch_size is not None and args.batch_size < 1)
             or (args.window_frames is not None and args.window_frames < 16)
             or args.checkpoint_every < 1 or args.max_runtime_minutes < 0):
         parser.error("epochs, batch size and checkpoint interval must be positive; runtime must be nonnegative")
@@ -273,7 +275,7 @@ def main() -> None:
     if start_epoch > cfg.epochs and best_checkpoint is not None:
         save_progress(start_epoch, start_batch, epoch_loss_sum, epoch_loss_count)
     for epoch in range(start_epoch, cfg.epochs + 1):
-        if should_stop(history, args.patience, "val_note_f1"):
+        if should_stop(history, args.patience, "val_note_f1", args.min_epochs):
             save_progress(epoch, 0, 0.0, 0)
             break
         order_generator = torch.Generator().manual_seed(cfg.seed + epoch)
@@ -337,6 +339,7 @@ def main() -> None:
               "best_epoch": best_checkpoint["epoch"], "threshold": threshold,
               "validation": val, "test": test, "history": history,
               "stopped_early": len(history) < cfg.epochs,
+              "min_epochs": args.min_epochs, "patience": args.patience,
               "split": manifest.get("split", "dataset-defined train/validation/test")}
     (args.output / f"{args.variant}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps({"variant": args.variant, "test": test}, indent=2))

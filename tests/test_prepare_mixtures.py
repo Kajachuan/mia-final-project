@@ -92,14 +92,22 @@ def test_mixture_cache_uses_demucs_estimates_and_can_resume(tmp_path, monkeypatc
 
     mixed = tmp_path / "combined"
     monkeypatch.setattr(prepare_five, "pitch_features", lambda *a: fake_pitch(*a) + 1)
-    prepare_mixtures.prepare(slakh, vocals, mixed, 0, .3, separator=FakeSeparator(),
+    prepare_mixtures.prepare(slakh, vocals, mixed, 500, .3, separator=FakeSeparator(),
                              device=torch.device("cpu"), combined=True)
-    assert not prepare_mixtures.compatible_spec(mixed, prepare_mixtures.make_spec(slakh, 0, .3))
+    assert not prepare_mixtures.compatible_spec(mixed, prepare_mixtures.make_spec(slakh, 500, .3))
     for stem in ("guitar", "piano"):
         manifest = json.loads((mixed / stem / "manifest.json").read_text())
         assert manifest["isolated_train"] == ["train_Track_train"]
         assert [p.name for p in (mixed/stem/"isolated").iterdir()] == ["train_Track_train.npz"]
     assert not (mixed/"bass"/"isolated").exists()
+    full = tmp_path / "full"
+    before = len(calls)
+    prepare_mixtures.prepare(slakh, vocals, full, 0, .3, separator=FakeSeparator(),
+                             device=torch.device("cpu"), combined=True, slakh_cache=mixed)
+    assert len(calls) == before + 40  # Recompute vocal mixtures, reuse only Slakh.
+    assert (full/"guitar"/"isolated"/"train_Track_train.npz").is_file()
+    assert prepare_mixtures.compatible_spec(full, prepare_mixtures.make_spec(slakh, 0, .3,
+                                                                          combined=True))
     monkeypatch.setattr(prepare_five, "pitch_features", fake_pitch)
 
     # Exercise the diagnostics with the same cache, including old checkpoint defaults.
