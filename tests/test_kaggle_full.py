@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -57,6 +58,27 @@ def test_preparation_uses_only_matching_instrumental_cache(tmp_path, code):
         assert "--combined" in cmd and "--resume-root" not in cmd
         assert ("--slakh-cache" in cmd) == (seconds == 20)
         assert not ns["DATA_READY"]
+
+
+def test_full_resume_requires_same_plan_and_known_patch(tmp_path, code):
+    ns = dict(DATA_READY=False, json=json)
+    exec(code[8], ns)
+    matches = ns["compatible_plan"]
+    plan = tmp_path / "plan.json"
+    current = dict(revision="07b9b9b95163938f328d0ed7dc56807bedaee105", steps=2256)
+    plan.write_text(json.dumps(current))
+    assert matches(tmp_path, current)
+
+    old = dict(current, revision="498e8341fe1acb2397fa63b64bae38a44bc53d72")
+    plan.write_text(json.dumps(old))
+    assert not matches(tmp_path, current)
+    patch = tmp_path / "correccion_slakh_00616.patch"
+    patch.write_bytes(b"sample")
+    assert not matches(tmp_path, current)
+    ns["SLAKH_PATCH_SHA256"] = sha256(b"sample").hexdigest()
+    assert matches(tmp_path, current)
+    assert not matches(tmp_path, dict(current, steps=700))
+    assert not matches(tmp_path, dict(current, revision="another-revision"))
 
 
 @pytest.mark.parametrize("gpus", [1, 2])
