@@ -219,6 +219,20 @@ def cache_pair(track, metadata, stem, bounds, events, target, previous, device):
     return True
 
 
+def preparation_order(splits, resume_root):
+    """Check the interrupted track first. Validate every previous file as usual."""
+    order = sorted(splits.items())
+    if resume_root and (resume_root / "mix_status.json").is_file():
+        status = json.loads((resume_root / "mix_status.json").read_text(encoding="utf8"))
+        n = status.get("completed")
+        if (status.get("phase") == "slakh" and status.get("total") == len(order)
+                and isinstance(n, int) and 0 < n < len(order)):
+            order.insert(0, order.pop(n))
+            print(f"Resuming Slakh from {n}/{len(order)}, checking {order[0][0].name} first",
+                  flush=True)
+    return order
+
+
 def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int,
             seconds: float, resume_root: Path | None = None,
             separator=None, device: torch.device | None = None,
@@ -286,8 +300,9 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
                                          "db": float(archive["vocal_db"].item())}
 
     reused = 0
+    order = preparation_order(splits, resume_root)
     write_status("in_progress", "slakh", 0, len(splits))
-    for number, (track, split) in enumerate(sorted(splits.items()), 1):
+    for number, (track, split) in enumerate(order, 1):
         metadata = yaml.safe_load((track / "metadata.yaml").read_text(encoding="utf-8"))
         mix_path = next((track / f"mix{suffix}" for suffix in (".flac", ".wav")
                          if (track / f"mix{suffix}").is_file()), None)
@@ -337,8 +352,9 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
                     manifests[stem]["out_of_range_notes"] += max(0, len(references[stem]) - kept)
             manifests[stem]["counts"][split] += 1
             manifests[stem]["file_splits"][name] = split
-        if number % 10 == 0:
-            print(f"Separated and cached {number}/{len(splits)} Slakh mixtures", flush=True)
+        if number % 10 == 0 or (resume_root and number <= 2):
+            print(f"Separated and cached {number}/{len(splits)} Slakh mixtures, "
+                  f"last={name}, reused={reused}", flush=True)
         write_status("in_progress", "slakh", number, len(splits))
         if time_exhausted():
             write_status("paused", "slakh", number, len(splits))
