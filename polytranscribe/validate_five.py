@@ -17,7 +17,7 @@ from .features import FEATURE_VERSION, pitch_features
 from .metrics import decode_notes, matched_notes
 from .model import build_transcriber, predict_in_chunks
 from .prepare_five import vocal_files, vocal_split
-from .prepare_mixtures import (estimated_audio, excerpt_bounds, instrumental_events,
+from .prepare_mixtures import (bass_source_status, estimated_audio, excerpt_bounds, instrumental_events,
                                mix_vocal, clip_events)
 from .separate import MODEL, separate_waveform
 from .sources import bass_crop_audit, isolated
@@ -35,7 +35,7 @@ def from_audio(signal, rate, cfg, stem, model, device, reference):
     return probs[0].numpy(), torch.sigmoid(logits[0]).numpy(), target.astype(bool), reference
 
 
-def paired(root, stem, files, outputs, cfg, model, device, seconds):
+def paired(root, stem, files, outputs, cfg, model, device, seconds, *, rendered_bass=False):
     """Use the cached labels for both arms. Check crop identity before pairing."""
     estimates, clean, tracks, skipped = [], [], [], {}
     votes = {"-12": 0, "0": 0, "+12": 0}
@@ -48,6 +48,10 @@ def paired(root, stem, files, outputs, cfg, model, device, seconds):
         track = root / "validation" / name
         start, frames, rate = excerpt_bounds(audio_file(track / "mix"), seconds, file.stem)
         meta = yaml.safe_load((track / "metadata.yaml").read_text(encoding="utf-8"))
+        if rendered_bass and stem == "bass":
+            sources = bass_source_status(track, meta)
+            meta["stems"] = {k: v for k, v in meta["stems"].items()
+                             if sources.get(k) not in ("percussion", "not_rendered")}
         events = clip_events(instrumental_events(track, meta, stem), start/rate, frames/rate)
         ref = [(max(0, a), b, p) for a, b, p in events if cfg.midi_min <= p <= cfg.midi_max]
         if len(ref) != len(output[3]) or not np.allclose(ref, output[3], atol=1e-5, rtol=0):
@@ -126,14 +130,14 @@ def bass_tails(outputs, cfg, threshold, decoder):
             "f1": counts["f1"] if counts["tp"] + counts["fn"] else None}
 
 
-def extra_bass(root, files, cfg, model, device, threshold, decoder, seconds):
+def extra_bass(root, files, cfg, model, device, threshold, decoder, seconds, *, rendered_bass=False):
     """Separate stress panel. Select by reference pitch only, never by model errors."""
     outputs, crops = [], []
     separator = None
     for file in files:
         track = root / "validation" / file.stem[4:]
         meta = yaml.safe_load((track / "metadata.yaml").read_text(encoding="utf-8"))
-        events = instrumental_events(track, meta, "bass")
+        events = instrumental_events(track, meta, "bass", rendered_bass=rendered_bass)
         mix = audio_file(track / "mix")
         first, frames, rate = excerpt_bounds(mix, seconds, file.stem)
         candidates = [a for a, b, p in events if cfg.midi_min <= p <= cfg.midi_max
@@ -187,6 +191,7 @@ def run(slakh, vocals, cache, checkpoint, output, retune=False):
     manifest = json.loads((cache / "vocals" / "manifest.json").read_text())
     evidence = manifest["vocal_evidence"]
     spec = json.loads(manifest["source"])
+    rendered_bass = bool(spec.get("bass_reference"))
     report = {"variant": saved["variant"], "epoch": saved["epoch"], "test": None,
               "validation": {}, "original_panel": {}, "paired": {}}
     if retune:
@@ -219,10 +224,11 @@ def run(slakh, vocals, cache, checkpoint, output, retune=False):
                         **bass_tails(subset, cfg, threshold, decoder)}
             if not retune:
                 report["bass_stress"] = extra_bass(slakh, files, cfg, model, device,
-                                                   threshold, decoder, spec["seconds"])
+                                                   threshold, decoder, spec["seconds"],
+                                                   rendered_bass=rendered_bass)
                 print("Bass stress", report["bass_stress"], flush=True)
         demucs, oracle, info = paired(slakh, stem, files, outputs, cfg, model, device,
-                                      spec["seconds"])
+                                      spec["seconds"], rendered_bass=rendered_bass)
         for name, group in (("demucs", demucs), ("isolated", oracle)):
             info[name] = summarize(group, threshold, cfg, decoder=decoder) if group else None
             if group:

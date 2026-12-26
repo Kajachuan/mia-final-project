@@ -254,3 +254,30 @@ def predict_in_chunks(model: nn.Module, x: torch.Tensor, device: torch.device,
         onsets[..., start:start + window_frames] += onset
         counts[..., start:start + window_frames] += 1
     return notes / counts, onsets / counts
+
+
+@torch.no_grad()
+def recover_high_bass(model, x, device, cfg, note, onset):
+    """Re-evaluate upper rows under the learned lower-register positional prior.
+
+    The shared encoder is pitch-aligned. Removing the first octave leaves every
+    harmonic channel intact but presents MIDI 68 at the position used for 56.
+    Restore the original row indices and keep normal-register decisions intact.
+    Both inputs and outputs use note probabilities and onset logits on CPU.
+    """
+    first = 68 - cfg.midi_min
+    if first < 12 or first >= cfg.pitches or x.shape[2] != cfg.pitches:
+        raise ValueError("Bass recovery needs the upper register and a lower octave")
+    shifted, attacks = predict_in_chunks(model, x[:, :, 12:, :], device, stem="bass")
+    high = slice(first, None)
+    alt = shifted[:, first - 12:]
+    # Reject likely overtones of a strong lower note. Compare the fundamental
+    # with its own subharmonic map, never with validation labels.
+    fundamental = x[:, 0, high].cpu()
+    evidence = fundamental > x[:, 2, high].cpu()
+    lower = note[:, first - 12:-12]
+    use = evidence & (lower < .5) & (alt > note[:, high])
+    recovered, logits = note.clone(), onset.clone()
+    recovered[:, high] = torch.where(use, alt, note[:, high])
+    logits[:, high] = torch.where(use, attacks[:, first - 12:], onset[:, high])
+    return recovered, logits

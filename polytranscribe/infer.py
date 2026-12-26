@@ -12,7 +12,7 @@ import torch
 from .config import Config
 from .features import FEATURE_VERSION, drum_features, load_audio, pitch_features
 from .metrics import decode_drums, decode_notes, paper_voicing_gate
-from .model import build_transcriber, predict_in_chunks
+from .model import build_transcriber, predict_in_chunks, recover_high_bass
 from .stems import TARGET_STEMS
 from .vocals import reject_vocals, relative_db
 
@@ -106,7 +106,8 @@ def write_multitrack_midi(events_by_stem: dict[str, list[tuple[float, float, int
 
 
 def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
-                    stem: str | None = None, *, mixture: Path | None = None) -> int:
+                    stem: str | None = None, *, mixture: Path | None = None,
+                    high_bass: bool = False) -> int:
     """Apply a pitched or percussion model to its corresponding stem."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     saved, model = load_model(str(checkpoint.resolve()), checkpoint.stat().st_mtime_ns,
@@ -126,6 +127,8 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         cfg = Config(**saved["config"])
         threshold = saved["threshold"]
     task = saved.get("task", "pitched")
+    if high_bass and (not shared or stem != "bass"):
+        raise ValueError("High bass recovery requires a shared bass checkpoint")
     if stem == "vocals" and mixture is not None and "vocal_floor_db" in saved:
         db = relative_db(sf.read(audio_path, dtype="float32")[0],
                          sf.read(mixture, dtype="float32")[0])
@@ -137,6 +140,8 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         features = drum_features(audio, cfg, device) if task == "drums" else pitch_features(audio, cfg, device)
         x = torch.from_numpy(features.astype("float32"))[None]
         note, onset = predict_in_chunks(model, x, device, stem=stem if shared else None)
+        if high_bass:
+            note, onset = recover_high_bass(model, x, device, cfg, note, onset)
         note_prob = note[0].cpu().numpy()
         if saved.get("gate_mode") == "paper_fixed":
             if task == "drums":
@@ -158,8 +163,10 @@ def main() -> None:
     parser.add_argument("--stem", choices=TARGET_STEMS,
                         help="Required for a shared pitched checkpoint")
     parser.add_argument("--mixture", type=Path, help="Original mix for the vocal level check")
+    parser.add_argument("--high-bass", action="store_true")
     args = parser.parse_args()
-    count = transcribe_stem(args.audio, args.checkpoint, args.midi, args.stem, mixture=args.mixture)
+    count = transcribe_stem(args.audio, args.checkpoint, args.midi, args.stem,
+                            mixture=args.mixture, high_bass=args.high_bass)
     print(f"Wrote {count} notes to {args.midi}")
 
 

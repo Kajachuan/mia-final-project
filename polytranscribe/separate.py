@@ -15,7 +15,8 @@ MODEL = "htdemucs_6s"
 
 
 def separate_waveform(model, waveform, sample_rate: int,
-                      device: torch.device) -> dict[str, torch.Tensor]:
+                      device: torch.device, *, refine_instruments=False,
+                      return_baseline=False):
     """Separate an in-memory mixture with the same settings as file inference."""
     if waveform.shape[1] > 2:
         waveform = waveform.mean(axis=1, keepdims=True)
@@ -24,17 +25,34 @@ def separate_waveform(model, waveform, sample_rate: int,
     reference = mix.mean(0)
     mean = reference.mean()
     std = reference.std().clamp_min(1e-8)
-    with torch.no_grad():
-        sources = apply_model(model, ((mix - mean) / std)[None], device=device,
-                              shifts=0, split=True, overlap=0.25)[0]
-    sources = sources * std + mean
+    normalized = ((mix - mean) / std)[None]
+
+    def aligned_pass(offset, overlap):
+        # Shift the window boundaries without rolling the end into the intro.
+        padded = torch.nn.functional.pad(normalized, (offset, 0)) if offset else normalized
+        with torch.no_grad():
+            stems = apply_model(model, padded, device=device, shifts=0, split=True,
+                                overlap=overlap)[0]
+        return stems[..., offset:offset + mix.shape[-1]] * std + mean
+
+    sources = aligned_pass(0, .25)
     result = dict(zip(model.sources, sources, strict=True))
     if set(result) != set(STEMS):
         raise ValueError(f"Unexpected htdemucs_6s sources: {sorted(result)}")
-    return result
+    if not refine_instruments:
+        if return_baseline:
+            raise ValueError("A paired comparison requires refinement")
+        return result
+    # Fixed delays make the comparison reproducible across checkpoints.
+    refined = result.copy()
+    for count, delay in enumerate((.19, .41), start=2):
+        extra = aligned_pass(round(model.samplerate * delay), .5)
+        for name in ("guitar", "piano"):
+            refined[name] = torch.lerp(refined[name], extra[model.sources.index(name)], 1 / count)
+    return (result, refined) if return_baseline else refined
 
 
-def separate(audio: Path, output_dir: Path) -> dict[str, Path]:
+def separate(audio: Path, output_dir: Path, *, refine_instruments=False) -> dict[str, Path]:
     """Run pretrained htdemucs_6s and return six stems; downloads weights on first use."""
     audio = audio.resolve()
     if not audio.is_file():
@@ -45,8 +63,9 @@ def separate(audio: Path, output_dir: Path) -> dict[str, Path]:
     model.eval()
     waveform, sample_rate = sf.read(audio, dtype="float32", always_2d=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    sources = separate_waveform(model, waveform, sample_rate, device)
-    stem_dir = output_dir / MODEL / audio.stem
+    sources = separate_waveform(model, waveform, sample_rate, device,
+                                refine_instruments=refine_instruments)
+    stem_dir = output_dir / (MODEL + ("_refined" if refine_instruments else "")) / audio.stem
     stem_dir.mkdir(parents=True, exist_ok=True)
     stems = {}
     for name, source in sources.items():
@@ -60,8 +79,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audio", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--refine-instruments", action="store_true")
     args = parser.parse_args()
-    for name, path in separate(args.audio, args.output_dir).items():
+    for name, path in separate(args.audio, args.output_dir,
+                               refine_instruments=args.refine_instruments).items():
         print(f"{name}: {path}")
 
 

@@ -72,11 +72,33 @@ def estimated_audio(source: torch.Tensor, source_rate: int, target_rate: int) ->
     return torch.from_numpy(signal.copy())
 
 
-def instrumental_events(track: Path, metadata: dict, stem: str) -> list[tuple[float, float, int]]:
+def bass_source_status(track, metadata):
+    """Distinguish a confirmed omitted render from an incomplete distribution."""
+    directory = source_dir(track, metadata.get("audio_dir", "stems"))
+    result = {}
+    for key, row in metadata["stems"].items():
+        if str(row.get("inst_class", "")).lower() != "bass":
+            continue
+        if row.get("is_drum", False):
+            result[key] = "percussion"
+        elif any((directory / f"{key}{ext}").is_file() for ext in (".wav", ".flac")):
+            result[key] = "available"
+        elif row.get("audio_rendered") is False:
+            result[key] = "not_rendered"
+        else:
+            result[key] = "missing"
+    return result
+
+
+def instrumental_events(track: Path, metadata: dict, stem: str, *,
+                        rendered_bass=False) -> list[tuple[float, float, int]]:
     notes = []
     midi_dir = source_dir(track, metadata.get("midi_dir", "MIDI"))
     audio_dir = source_dir(track, metadata.get("audio_dir", "stems"))
+    status = bass_source_status(track, metadata) if rendered_bass and stem == "bass" else {}
     for source_id, item in metadata["stems"].items():
+        if status.get(source_id) in ("not_rendered", "percussion"):
+            continue
         selected = (item.get("is_drum", False) if stem == "drums"
                     else str(item.get("inst_class", "")).lower() == stem)
         if selected:
@@ -145,8 +167,11 @@ def bass_audit(counts: Counter) -> dict:
 PAIRED_STEMS = ("guitar", "piano")
 
 
-def make_spec(slakh_root: Path, max_tracks: int, seconds: float, *, combined=False) -> dict:
+def make_spec(slakh_root: Path, max_tracks: int, seconds: float, *, combined=False,
+              rendered_bass=False, refine_instruments=False) -> dict:
     return {**({"paired_training": list(PAIRED_STEMS)} if combined else {}),
+            **({"bass_reference": "exclude_confirmed_unrendered_v1"} if rendered_bass else {}),
+            **({"instrument_ensemble": "aligned_3_v1"} if refine_instruments else {}),
             "schema": MIX_SCHEMA, "feature_version": FEATURE_VERSION,
             "pitch_ranges": {stem: list(bounds) for stem, bounds in PITCH_RANGES.items()},
             "vocal_negatives": "Slakh Demucs estimates",
@@ -237,9 +262,10 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
             seconds: float, resume_root: Path | None = None,
             separator=None, device: torch.device | None = None,
             max_runtime_minutes: float = 0, *, combined: bool = False,
-            slakh_cache: Path | None = None) -> dict:
+            slakh_cache: Path | None = None, rendered_bass=False, refine_instruments=False) -> dict:
     """Build all five caches, reusing completed examples from an earlier run."""
-    spec = make_spec(slakh_root, max_tracks, seconds, combined=combined)
+    spec = make_spec(slakh_root, max_tracks, seconds, combined=combined,
+                     rendered_bass=rendered_bass, refine_instruments=refine_instruments)
     output.mkdir(parents=True, exist_ok=True)
     spec_path = output / "mix_spec.json"
     if spec_path.exists() and not compatible_spec(output, spec):
@@ -317,7 +343,8 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
         reused += int(not pending)
         start_frame, frames, rate = excerpt_bounds(mix_path, seconds, name)
         start, duration = start_frame / rate, frames / rate
-        references = {stem: clip_events(instrumental_events(track, metadata, stem), start,
+        refs_meta = {"rendered_bass": True} if rendered_bass else {}
+        references = {stem: clip_events(instrumental_events(track, metadata, stem, **refs_meta), start,
                                         duration, drums=stem == "drums")
                       for stem in targets if stem != "vocals"}
         # The Demucs vocal residual on an instrumental mix is a hard negative.
@@ -326,7 +353,8 @@ def prepare(slakh_root: Path, vocadito_root: Path, output: Path, max_tracks: int
         if pending:
             excerpt, _, _ = read_excerpt(mix_path, seconds, name)
             model = get_separator()
-            estimates = separate_waveform(model, excerpt, rate, device)
+            options = {"refine_instruments": True} if refine_instruments else {}
+            estimates = separate_waveform(model, excerpt, rate, device, **options)
             for stem in pending:
                 audio = estimated_audio(estimates[stem], model.samplerate,
                                         config_for_stem(stem).sample_rate)
@@ -447,6 +475,8 @@ def main() -> None:
     parser.add_argument("--slakh-cache", type=Path,
                         help="Reuse matching Slakh crops from the combined 500-track experiment")
     parser.add_argument("--max-slakh-tracks", type=int, default=100)
+    parser.add_argument("--rendered-bass", action="store_true")
+    parser.add_argument("--refine-instruments", action="store_true")
     parser.add_argument("--seconds", type=float, default=20.0)
     parser.add_argument("--combined", action="store_true",
                         help="Cache aligned isolated guitar and piano inputs on train only")
@@ -459,7 +489,8 @@ def main() -> None:
     prepare(args.slakh_root, args.vocadito_root, args.output,
             args.max_slakh_tracks, args.seconds, args.resume_root,
             max_runtime_minutes=args.max_runtime_minutes, combined=args.combined,
-            slakh_cache=args.slakh_cache)
+            slakh_cache=args.slakh_cache, rendered_bass=args.rendered_bass,
+            refine_instruments=args.refine_instruments)
 
 
 if __name__ == "__main__":
