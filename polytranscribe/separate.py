@@ -5,6 +5,7 @@ from pathlib import Path
 
 import soundfile as sf
 import torch
+from scipy.signal import resample_poly
 from demucs.apply import apply_model
 from demucs.audio import convert_audio
 from demucs.pretrained import get_model
@@ -52,7 +53,16 @@ def separate_waveform(model, waveform, sample_rate: int,
     return (result, refined) if return_baseline else refined
 
 
-def separate(audio: Path, output_dir: Path, *, refine_instruments=False) -> dict[str, Path]:
+def half_speed_bass(model, waveform, sample_rate, device):
+    """Move the mixture down an octave *before* separation, then undo the shift."""
+    slow = resample_poly(waveform, 2, 1, axis=0)
+    estimate = separate_waveform(model, slow, sample_rate, device)["bass"]
+    restored = resample_poly(estimate.detach().cpu().numpy(), 1, 2, axis=-1)
+    return torch.from_numpy(restored.copy())
+
+
+def separate(audio: Path, output_dir: Path, *, refine_instruments=False,
+             rescue_bass=False) -> dict[str, Path]:
     """Run pretrained htdemucs_6s and return six stems; downloads weights on first use."""
     audio = audio.resolve()
     if not audio.is_file():
@@ -65,6 +75,8 @@ def separate(audio: Path, output_dir: Path, *, refine_instruments=False) -> dict
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     sources = separate_waveform(model, waveform, sample_rate, device,
                                 refine_instruments=refine_instruments)
+    if rescue_bass:
+        sources["bass_rescue"] = half_speed_bass(model, waveform, sample_rate, device)
     stem_dir = output_dir / (MODEL + ("_refined" if refine_instruments else "")) / audio.stem
     stem_dir.mkdir(parents=True, exist_ok=True)
     stems = {}

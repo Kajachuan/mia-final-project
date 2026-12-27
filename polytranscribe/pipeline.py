@@ -43,22 +43,27 @@ def checkpoint_paths(models_root: Path, shared_variant: str | None = None) -> di
 
 
 def transcribe_mix(audio: Path, models_root: Path, output_dir: Path, *,
-                   shared_variant: str | None = None, refine_instruments=False,
-                   high_bass=False) -> dict:
-    """Keep historical inference unless an explicit refinement is requested."""
+                   shared_variant: str | None = None, refine_instruments=True,
+                   high_bass=False, rescue_bass=False) -> dict:
+    """Use aligned guitar/piano separation and keep bass experiments opt-in."""
     models = checkpoint_paths(models_root, shared_variant)
     shared = models["guitar"] == models["vocals"]
     output_dir.mkdir(parents=True, exist_ok=True)
-    if high_bass and not shared:
+    if high_bass and rescue_bass:
+        raise ValueError("Choose only one bass experiment")
+    if (high_bass or rescue_bass) and not shared:
         raise ValueError("High bass recovery requires a shared model")
-    options = {"refine_instruments": True} if refine_instruments else {}
-    stems = separate(audio, output_dir / "stems", **options)
+    stems = separate(audio, output_dir / "stems", refine_instruments=refine_instruments,
+                     rescue_bass=rescue_bass)
+    alternate = stems.pop("bass_rescue") if rescue_bass else None
     note_counts = {}
     estimated = {}
     for stem in TARGET_STEMS:
         midi_path = output_dir / f"{stem}.mid"
         if stem != "drums" and shared:
             extra = {"high_bass": True} if high_bass and stem == "bass" else {}
+            if alternate is not None and stem == "bass":
+                extra["rescue_audio"] = alternate
             note_counts[stem] = transcribe_stem(stems[stem], models[stem], midi_path, stem,
                                                mixture=audio if stem == "vocals" else None, **extra)
         else:
@@ -71,6 +76,8 @@ def transcribe_mix(audio: Path, models_root: Path, output_dir: Path, *,
         "separator": MODEL,
         "refine_instruments": refine_instruments,
         "high_bass": high_bass,
+        "rescue_bass": rescue_bass,
+        "rescue_audio": str(alternate) if alternate is not None else None,
         "stems": {name: str(path) for name, path in stems.items()},
         "transcribed_stems": list(TARGET_STEMS),
         "excluded_stem": "other",
@@ -109,15 +116,20 @@ def main() -> None:
     models.add_argument("--checkpoint", type=Path,
                         help="Legacy one-guitar ablation checkpoint")
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--refine-instruments", action="store_true")
-    parser.add_argument("--high-bass", action="store_true")
+    parser.add_argument("--refine-instruments", action=argparse.BooleanOptionalAction,
+                        help="Three aligned guitar/piano passes (default for five stems)")
+    bass = parser.add_mutually_exclusive_group()
+    bass.add_argument("--high-bass", action="store_true", help="Legacy positional experiment")
+    bass.add_argument("--rescue-bass", action="store_true", help="Experimental half-speed separation")
     args = parser.parse_args()
-    if (args.shared_variant or args.refine_instruments or args.high_bass) and not args.models_root:
+    if (args.shared_variant or args.refine_instruments is not None or args.high_bass
+            or args.rescue_bass) and not args.models_root:
         parser.error("Shared options require --models-root")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     result = (transcribe_mix(args.audio, args.models_root, args.output_dir,
-                             shared_variant=args.shared_variant, refine_instruments=args.refine_instruments,
-                             high_bass=args.high_bass)
+                             shared_variant=args.shared_variant,
+                             refine_instruments=args.refine_instruments is not False,
+                             high_bass=args.high_bass, rescue_bass=args.rescue_bass)
               if args.models_root else transcribe_guitar_mix(args.audio, args.checkpoint, args.output_dir))
     print(json.dumps(result, indent=2))
 

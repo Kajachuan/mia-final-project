@@ -10,7 +10,8 @@ import yaml
 
 from polytranscribe import diagnose_full as diag, model, separate
 from polytranscribe.features import FEATURE_VERSION
-from polytranscribe.infer import write_midi
+from polytranscribe.bass_audit import activation_counts, energy_audit, energy_summary
+from polytranscribe.infer import merge_upper_bass, write_midi
 from polytranscribe.prepare_mixtures import bass_source_status, instrumental_events, make_spec
 from polytranscribe.stems import config_for_stem
 
@@ -105,7 +106,7 @@ def test_validation_manifest_rejects_wrong_partition(tmp_path):
         diag.validation_files(tmp_path, "bass")
 
 
-def test_bass_end_to_end_includes_false_alarms_on_negative_tracks(tmp_path):
+def test_bass_end_to_end_includes_false_alarms_on_negative_tracks(tmp_path, monkeypatch):
     cfg = config_for_stem("bass")
     paths = []
     for i in range(2):
@@ -120,12 +121,21 @@ def test_bass_end_to_end_includes_false_alarms_on_negative_tracks(tmp_path):
         paths.append(path)
         np.savez(path, x=np.zeros((10, cfg.pitches, 87)), y=np.zeros((cfg.pitches, 87)),
                  onset=np.zeros((cfg.pitches, 87)), events=np.asarray(refs).reshape(-1, 3))
-    fake = SimpleNamespace(cfg=lambda s: cfg, decode=lambda *a, **kw: ([], [(0., .5, 70)]))
-    report = diag.bass_panel(tmp_path, paths, {"fake": fake}, "cpu")
+    monkeypatch.setattr(diag, "half_speed_bass", lambda *a: torch.ones(1, 22050))
+    monkeypatch.setattr(diag, "features", lambda *a: torch.ones(1, 10, cfg.pitches, 87))
+    def predict(stem, x):
+        probs = np.full((cfg.pitches, 87), float(x.mean()))
+        return ([(0., .5, 70)] if x.mean() else [], probs, probs)
+    fake = SimpleNamespace(cfg=lambda s: cfg, predict=predict,
+                           saved=dict(decoders={"bass": {}}, thresholds={"bass": .5}))
+    report = diag.bass_panel(tmp_path, paths, {"fake": fake}, "cpu",
+                             SimpleNamespace(samplerate=22050))
     scores = report["results"]["fake"]
-    assert scores["original_reference"]["recovered"]["high"]["tp"] == 1
-    assert scores["original_reference"]["recovered"]["high"]["fp"] == 1
-    assert scores["reviewed_reference"]["recovered"]["high"]["fp"] == 2
+    assert scores["original_reference"]["guarded"]["high"]["tp"] == 1
+    assert scores["original_reference"]["guarded"]["high"]["fp"] == 1
+    assert scores["reviewed_reference"]["guarded"]["high"]["fp"] == 2
+    assert scores["negative_clips"] == 2
+    assert scores["negative_fp"] == dict(baseline=0, half_speed=2, guarded=2)
     diag.write_json(tmp_path / "scores.json", report)
 
 
@@ -151,8 +161,108 @@ def test_full_checkpoint_can_run_both_bass_passes(tmp_path):
         best_epoch=12, test=None, combined=True, **common)))
     frozen = diag.Frozen.load(tmp_path, "shared_gated", torch.device("cpu"))
     x = torch.randn(1, 10, config_for_stem("bass").pitches, 30)
-    base, enhanced = frozen.decode("bass", x, recover=True)
-    assert [e for e in base if e[2] < 68] == [e for e in enhanced if e[2] < 68]
+    arms, _ = diag.bass_comparison(frozen, x, x * .5)
+    for key in ("guarded", "half_speed"):
+        assert [e for e in arms["baseline"] if e[2] < 68] == [e for e in arms[key] if e[2] < 68]
+
+
+def test_half_speed_operates_before_separation_and_restores_timing(monkeypatch):
+    sr = 22050
+    audio = np.zeros((sr + 1, 2), dtype=np.float32)
+    audio[3100] = 1.
+    def identity(model, data, rate, device):
+        assert rate == sr and len(data) == 2 * len(audio)
+        assert np.argmax(data[:, 0]) == 6200
+        return {"bass": torch.from_numpy(data.T)}
+    monkeypatch.setattr(separate, "separate_waveform", identity)
+    restored = separate.half_speed_bass(None, audio, sr, "cpu")
+    assert restored.shape == (2, len(audio)) and restored.dtype == torch.float32
+    assert restored[0].argmax().item() == 3100
+
+
+def test_bass_panel_with_isolated_source_and_two_frozen_variants(tmp_path, monkeypatch):
+    cfg = config_for_stem("bass")
+    track = tmp_path / "validation/Track01501"
+    (track / "MIDI").mkdir(parents=True)
+    (track / "stems").mkdir()
+    (track / "metadata.yaml").write_text("stems: {s: {inst_class: Bass}}")
+    sr = cfg.sample_rate
+    audio = np.sin(2*np.pi*440*np.arange(sr)/sr).astype(np.float32)
+    for path in (track / "mix.wav", track / "stems/s.wav"):
+        sf.write(path, audio, sr)
+    refs = [(0., .5, 69)]
+    write_midi(refs, track / "MIDI/s.mid")
+    path = tmp_path / "val_Track01501.npz"
+    np.savez(path, x=np.zeros((10, cfg.pitches, 87)), y=np.zeros((cfg.pitches, 87)),
+             onset=np.zeros((cfg.pitches, 87)), events=np.array(refs, dtype=np.float32))
+    def identity(model, data, rate, device):
+        return {"bass": torch.from_numpy(data.T)}
+    monkeypatch.setattr(separate, "separate_waveform", identity)
+    monkeypatch.setattr(diag, "separate_waveform", identity)
+    saved = dict(configs=dict(bass=cfg.to_dict()), thresholds=dict(bass=.7), decoders=dict(bass={}))
+    models = {k: diag.Frozen(saved, model.build_transcriber("pitched", k, cfg.pitches).eval(),
+                             torch.device("cpu")) for k in diag.VARIANTS}
+    report = diag.bass_panel(tmp_path, [path], models, "cpu", SimpleNamespace(samplerate=sr))
+    diag.write_json(tmp_path / "bass.json", report)
+    assert report["levels"]["measured"] == 1
+    for result in report["results"].values():
+        assert result["paired_clips"] == 1 and result["negative_clips"] == 0
+        assert result["activation"]["isolated"]["high"] == 1
+        for key, scores in result["reviewed_reference"].items():
+            assert scores["high"]["tp"] + scores["high"]["fn"] == 1
+
+
+def test_bass_merge_keeps_existing_attacks_and_vetoes_octaves():
+    cfg = config_for_stem("bass")
+    base = [(0., .5, 48), (0., .5, 58), (.2, .45, 75)]
+    extra = [(.2, .38, p) for p in (67, 68, 70, 71, 72, 75, 88)]
+    attacks = np.ones((cfg.pitches, 100))
+    attacks[71-cfg.midi_min, :40] = .39
+    merged = merge_upper_bass(base, extra, attacks, cfg, .4)
+    assert merged == sorted(base + [(.2, .38, 68), (.2, .38, 88)])
+    assert len(base) == 3
+
+
+def test_audit_measures_attenuation_before_peak_normalization():
+    sr = 22050
+    audio = np.sin(2*np.pi*220*np.arange(sr)/sr).astype(np.float32)
+    ref = [(0., .4, 69), (.2, .22, 70), (0., .4, 57)]
+    low = torch.from_numpy(audio[None]) * .1
+    high = torch.from_numpy(audio[None])
+    rows = energy_audit(ref, audio, sr, low, high, sr)
+    summary = energy_summary(rows)
+    assert summary["measured"] == 1 and summary["bands"] == {-12: 1}
+    assert summary["baseline_db"] == pytest.approx(-20, abs=.01)
+    assert summary["half_speed_db"] == pytest.approx(0, abs=.01)
+    assert energy_summary(energy_audit(ref, 0*audio, sr, low, high, sr))["measured"] == 0
+    cfg = config_for_stem("bass")
+    probabilities = np.zeros((cfg.pitches, 100))
+    probabilities[69-cfg.midi_min, 1] = .8
+    assert activation_counts(ref, probabilities, cfg, .7, {}) == dict(
+        high=2, active=1, short=1, simultaneous=2)
+
+
+def test_stress_keeps_historical_labels_and_scores_reviewed_ones(tmp_path, monkeypatch):
+    name = "Track01501"
+    cfg = config_for_stem("bass")
+    track = tmp_path / "validation" / name
+    (track / "MIDI").mkdir(parents=True)
+    sf.write(track / "mix.wav", np.zeros(22050), 22050)
+    write_midi([(0., .5, 71)], track / "MIDI/s.mid")
+    (track / "metadata.yaml").write_text("stems: {s: {inst_class: Bass, audio_rendered: false}}")
+    reports = tmp_path / "runs_five"
+    reports.mkdir()
+    diag.write_json(reports / "diagnostico_fake.json",
+                    dict(bass_stress=dict(crops=[dict(track=name, start=0.)]*10)))
+    monkeypatch.setattr(diag, "separate_waveform", lambda *a: {"bass": None})
+    monkeypatch.setattr(diag, "half_speed_bass", lambda *a: None)
+    monkeypatch.setattr(diag, "features", lambda *a: None)
+    monkeypatch.setattr(diag, "bass_comparison", lambda *a: (dict.fromkeys(diag.BASS_ARMS, []), {}))
+    report = diag.bass_stress(tmp_path, tmp_path, [Path("val_" + name + ".npz")],
+                              {"fake": SimpleNamespace(cfg=lambda s: cfg)}, "cpu",
+                              SimpleNamespace(samplerate=22050))
+    assert report["results"]["fake"]["guarded"]["high"]["fn"] == 10
+    assert report["reviewed_results"]["fake"]["guarded"]["high"]["fn"] == 0
 
 
 def test_paired_panels_use_same_estimates_for_both_variants(tmp_path, monkeypatch):

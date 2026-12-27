@@ -103,7 +103,7 @@ def test_five_stem_pipeline_writes_independent_tracks(tmp_path, monkeypatch):
         path = tmp_path / f"{stem}.wav"
         path.write_bytes(b"fixture")
         stems[stem] = path
-    monkeypatch.setattr(pipeline, "separate", lambda audio, output: stems)
+    monkeypatch.setattr(pipeline, "separate", lambda audio, output, **kw: stems)
     calls = []
 
     def fake_transcribe(audio, checkpoint, midi):

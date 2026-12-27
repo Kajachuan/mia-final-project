@@ -13,15 +13,17 @@ import torch
 import yaml
 from demucs.pretrained import get_model
 
+from .bass_audit import activation_counts, energy_audit, energy_summary
 from .config import Config
 from .eval_slakh import audio_file
 from .features import FEATURE_VERSION, pitch_features
+from .infer import merge_upper_bass
 from .metrics import decode_notes, f1, note_scores
-from .model import build_transcriber, predict_in_chunks, recover_high_bass
+from .model import build_transcriber, predict_in_chunks
 from .prepare_five import vocal_files, vocal_split
 from .prepare_mixtures import (bass_source_status, clip_events, estimated_audio, excerpt_bounds,
                                instrumental_events, mix_vocal, read_excerpt)
-from .separate import MODEL, separate_waveform
+from .separate import MODEL, half_speed_bass, separate_waveform
 from .sources import isolated
 from .train import read_cache
 from .vocals import reject_vocals, relative_db
@@ -29,6 +31,7 @@ from .vocals import reject_vocals, relative_db
 
 LEVELS = (0, -6, -12, -18)
 VARIANTS = ("shared_plain", "shared_gated")
+BASS_ARMS = ("baseline", "half_speed", "guarded")
 
 
 def read_json(path):
@@ -99,20 +102,16 @@ class Frozen:
     def cfg(self, stem):
         return Config(**self.saved["configs"][stem])
 
-    def decode(self, stem, x, *, recover=False):
+    def predict(self, stem, x):
         cfg = self.cfg(stem)
         note, onset = predict_in_chunks(self.model, x, self.device, stem=stem)
+        probs, attacks = note[0].numpy(), onset[0].sigmoid().numpy()
+        events = decode_notes(probs, attacks, cfg, threshold=self.saved["thresholds"][stem],
+                              **self.saved["decoders"][stem])
+        return events, probs, attacks
 
-        def events(probs, logits):
-            return decode_notes(probs[0].numpy(), logits[0].sigmoid().numpy(), cfg,
-                                threshold=self.saved["thresholds"][stem],
-                                **self.saved["decoders"][stem])
-
-        base = events(note, onset)
-        if not recover:
-            return base
-        fixed = recover_high_bass(self.model, x, self.device, cfg, note, onset)
-        return base, events(*fixed)
+    def decode(self, stem, x):
+        return self.predict(stem, x)[0]
 
 
 def features(signal, rate, cfg, device):
@@ -141,10 +140,26 @@ def bass_metrics(pred, ref):
                 high_onset=counts(high, truth, onsets=True))
 
 
-def bass_summary(rows):
+def bass_summary(rows, arms=BASS_ARMS):
     return {arm: {metric: aggregate(r[arm][metric] for r in rows)
                   for metric in ("overall", "high", "high_onset")}
-            for arm in ("baseline", "recovered")}
+            for arm in arms}
+
+
+def bass_comparison(model, x, alternate):
+    base, native_probs, _ = model.predict("bass", x)
+    candidates, alt_probs, attacks = model.predict("bass", alternate)
+    cfg = model.cfg("bass")
+    decoder = model.saved["decoders"]["bass"]
+    # The unfiltered arm replaces only the upper register, never the lower notes.
+    raw = sorted([e for e in base if e[2] < 68] + [e for e in candidates if e[2] >= 68])
+    guarded = merge_upper_bass(base, candidates, attacks, cfg, decoder.get("onset_threshold", .5))
+    return (dict(baseline=base, half_speed=raw, guarded=guarded),
+            dict(baseline=native_probs, half_speed=alt_probs))
+
+
+def score_bass_arms(predictions, ref):
+    return {k: bass_metrics(events, ref) for k, events in predictions.items()}
 
 
 def bass_reference(track, start, frames, rate, cfg, cached):
@@ -172,9 +187,10 @@ def bass_reference(track, start, frames, rate, cfg, cached):
     return reviewed, signal, audit
 
 
-def bass_panel(slakh, paths, models, device):
+def bass_panel(slakh, paths, models, device, separator):
     rows = {k: [] for k in models}
     audit = {}
+    energy = []
     first = next(iter(models.values()))
     cfg = first.cfg("bass")
     for i, path in enumerate(paths, 1):
@@ -184,33 +200,55 @@ def bass_panel(slakh, paths, models, device):
         track = slakh / "validation" / name
         bounds = excerpt_bounds(audio_file(track / "mix"), 20., path.stem)
         reviewed, signal, audit[name] = bass_reference(track, *bounds, cfg, ref)
+        audio, rate, _ = read_excerpt(audio_file(track / "mix"), 20., path.stem)
+        restored = half_speed_bass(separator, audio, rate, device)
+        alternate = features(restored, separator.samplerate, cfg, device)
+        if signal is not None and audit[name]["reviewed_high"]:
+            native = separate_waveform(separator, audio, rate, device)["bass"]
+            measurements = energy_audit(reviewed, signal, rate, native, restored,
+                                        separator.samplerate)
+            audit[name]["levels"] = energy_summary(measurements)
+            energy.extend(measurements)
         clean = (features(torch.from_numpy(signal[None]), bounds[2], cfg, device)
                  if signal is not None else None)
         for variant, model in models.items():
-            base, fixed = model.decode("bass", torch.from_numpy(x[None]), recover=True)
-            row = dict(track=name, baseline=bass_metrics(base, ref), recovered=bass_metrics(fixed, ref))
+            estimates, probs = bass_comparison(model, torch.from_numpy(x[None]), alternate)
+            row = dict(track=name, **score_bass_arms(estimates, ref))
             if reviewed is not ref:
-                row["reviewed"] = dict(baseline=bass_metrics(base, reviewed),
-                                       recovered=bass_metrics(fixed, reviewed))
+                row["reviewed"] = score_bass_arms(estimates, reviewed)
             if clean is not None:
-                oracle, corrected = model.decode("bass", clean, recover=True)
-                row["isolated"] = dict(baseline=bass_metrics(oracle, reviewed),
-                                       recovered=bass_metrics(corrected, reviewed))
+                oracle, probs["isolated"], _ = model.predict("bass", clean)
+                row["isolated"] = dict(baseline=bass_metrics(oracle, reviewed))
+            row["activation"] = {
+                arm: activation_counts(reviewed, p, cfg, model.saved["thresholds"]["bass"],
+                                       model.saved["decoders"]["bass"]) for arm, p in probs.items()}
             rows[variant].append(row)
-        if i == 1 or i % 30 == 0:
+        if i == 1 or i % 10 == 0:
             print("Bass", i, "/", len(paths), "high clips",
                   sum(v["original_high"] > 0 for v in audit.values()), flush=True)
     results = {}
     for key, records in rows.items():
         paired = [r for r in records if "isolated" in r]
+        negatives = [r.get("reviewed", r) for r in records if not audit[r["track"]]["reviewed_high"]]
+        activation = {}
+        for arm in ("baseline", "half_speed", "isolated"):
+            counts_by_arm = Counter()
+            for row in records:
+                counts_by_arm.update(row["activation"].get(arm, {}))
+            activation[arm] = dict(counts_by_arm)
         results[key] = dict(original_reference=bass_summary(records),
                             reviewed_reference=bass_summary([r.get("reviewed", r) for r in records]),
                             paired_estimated=bass_summary([r.get("reviewed", r) for r in paired]),
-                            paired_isolated=bass_summary([r["isolated"] for r in paired]),
+                            paired_isolated=bass_summary([r["isolated"] for r in paired], ("baseline",)),
+                            negative_clips=len(negatives), activation=activation,
+                            negative_fp={a: sum(r[a]["high"]["fp"] for r in negatives)
+                                         for a in BASS_ARMS},
                             paired_clips=len(paired), by_track=records)
-        print("Bass MIDI >=68", key, {a: b["high"] for a, b in
-                                       results[key]["original_reference"].items()}, flush=True)
-    return dict(clips=len(paths), source_audit=audit, results=results)
+        print("Bass MIDI >=68 reviewed", key, {a: b["high"] for a, b in
+              results[key]["reviewed_reference"].items()}, "negative FP", results[key]["negative_fp"],
+              "activation", activation, flush=True)
+    print("Bass levels relative to isolated source", energy_summary(energy), flush=True)
+    return dict(clips=len(paths), source_audit=audit, levels=energy_summary(energy), results=results)
 
 
 def bass_stress(previous, slakh, paths, models, device, separator):
@@ -222,6 +260,7 @@ def bass_stress(previous, slakh, paths, models, device, separator):
         raise ValueError("Stress crops differ between the full checkpoints")
     cfg = next(iter(models.values())).cfg("bass")
     rows = {key: [] for key in models}
+    reviewed_rows = {key: [] for key in models}
     for crop in crops[0]:
         if crop["track"] not in allowed:
             raise ValueError("Stress example outside validation")
@@ -232,15 +271,21 @@ def bass_stress(previous, slakh, paths, models, device, separator):
             start = round(crop["start"] * rate)
             source.seek(start)
             audio = source.read(20 * rate, dtype="float32", always_2d=True)
-        events = instrumental_events(track, meta, "bass")
-        ref = [(max(0., a), b, p) for a, b, p in clip_events(events, start/rate, len(audio)/rate)
-               if cfg.midi_min <= p <= cfg.midi_max]
+        def reference(rendered):
+            events = instrumental_events(track, meta, "bass", rendered_bass=rendered)
+            return [(max(0., a), b, p) for a, b, p in clip_events(events, start/rate, len(audio)/rate)
+                    if cfg.midi_min <= p <= cfg.midi_max]
+        ref, reviewed = reference(False), reference(True)
         estimate = separate_waveform(separator, audio, rate, device)["bass"]
         x = features(estimate, separator.samplerate, cfg, device)
+        restored = half_speed_bass(separator, audio, rate, device)
+        alternate = features(restored, separator.samplerate, cfg, device)
         for key, model in models.items():
-            base, fixed = model.decode("bass", x, recover=True)
-            rows[key].append(dict(baseline=bass_metrics(base, ref), recovered=bass_metrics(fixed, ref)))
-    return dict(crops=crops[0], results={k: bass_summary(v) for k, v in rows.items()})
+            estimates, _ = bass_comparison(model, x, alternate)
+            rows[key].append(score_bass_arms(estimates, ref))
+            reviewed_rows[key].append(score_bass_arms(estimates, reviewed))
+    return dict(crops=crops[0], results={k: bass_summary(v) for k, v in rows.items()},
+                reviewed_results={k: bass_summary(v) for k, v in reviewed_rows.items()})
 
 
 def vocal_design(paths, val_tracks, backgrounds=8):
@@ -393,9 +438,9 @@ def run(previous, slakh, vocals, output, job):
                   epochs={k: m.saved["epoch"] for k, m in models.items()})
     print("Validation only", job, header, flush=True)
     if job == "bass_voice":
-        bass = bass_panel(slakh, files["bass"], models, device)
-        write_json(output / "bass.json", {**header, **bass})
         separator = get_model(MODEL).eval()
+        bass = bass_panel(slakh, files["bass"], models, device, separator)
+        write_json(output / "bass.json", {**header, **bass})
         stress = bass_stress(previous, slakh, files["bass"], models, device, separator)
         write_json(output / "bass_stress.json", {**header, **stress})
         voice = vocal_panel(slakh, vocals, files["vocals"], models, device, separator)

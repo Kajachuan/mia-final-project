@@ -105,9 +105,28 @@ def write_multitrack_midi(events_by_stem: dict[str, list[tuple[float, float, int
     midi.save(path)
 
 
+def merge_upper_bass(base, candidates, onset, cfg, onset_threshold):
+    """Add only independently attacked high notes from the restored separation."""
+    if cfg.midi_max < 68:
+        raise ValueError("Bass rescue requires an upper-register checkpoint")
+    merged = list(base)
+    for start, end, pitch in candidates:
+        if pitch < 68:
+            continue
+        # Never overwrite a native note or double its first two octaves.
+        if any(pitch - p in (0, 12, 24) and a < end and start < b for a, b, p in base):
+            continue
+        frame = round(start / cfg.frame_seconds)
+        radius = int(.05 / cfg.frame_seconds)
+        attack = onset[pitch - cfg.midi_min, max(0, frame-radius):frame+radius+1]
+        if attack.size and attack.max() >= onset_threshold:
+            merged.append((start, end, pitch))
+    return sorted(merged)
+
+
 def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
                     stem: str | None = None, *, mixture: Path | None = None,
-                    high_bass: bool = False) -> int:
+                    high_bass: bool = False, rescue_audio: Path | None = None) -> int:
     """Apply a pitched or percussion model to its corresponding stem."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     saved, model = load_model(str(checkpoint.resolve()), checkpoint.stat().st_mtime_ns,
@@ -127,7 +146,9 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         cfg = Config(**saved["config"])
         threshold = saved["threshold"]
     task = saved.get("task", "pitched")
-    if high_bass and (not shared or stem != "bass"):
+    if high_bass and rescue_audio is not None:
+        raise ValueError("Choose only one bass experiment")
+    if (high_bass or rescue_audio is not None) and (not shared or stem != "bass"):
         raise ValueError("High bass recovery requires a shared bass checkpoint")
     if stem == "vocals" and mixture is not None and "vocal_floor_db" in saved:
         db = relative_db(sf.read(audio_path, dtype="float32")[0],
@@ -151,6 +172,17 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
                   if task == "drums" else
                   decode_notes(note_prob, torch.sigmoid(onset[0]).cpu().numpy(),
                                cfg, threshold=threshold, **saved.get("decoders", {}).get(stem, {})))
+        if rescue_audio is not None:
+            alternate = load_audio(rescue_audio, cfg)
+            if abs(len(audio) - len(alternate)) > 1:
+                raise ValueError("Unaligned bass estimates")
+            x_alt = torch.from_numpy(pitch_features(alternate, cfg, device)[None]).float()
+            notes, attacks = predict_in_chunks(model, x_alt, device, stem="bass")
+            onset_alt = attacks[0].sigmoid().numpy()
+            decoder = saved.get("decoders", {}).get(stem, {})
+            candidates = decode_notes(notes[0].numpy(), onset_alt, cfg, threshold=threshold, **decoder)
+            events = merge_upper_bass(events, candidates, onset_alt, cfg,
+                                      decoder.get("onset_threshold", .5))
     write_midi(events, midi_path, stem=stem)
     return len(events)
 

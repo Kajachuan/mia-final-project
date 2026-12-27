@@ -22,9 +22,16 @@ def test_plain_pipeline_routes_conditioning_and_voice_filter(tmp_path, monkeypat
                    models / f"{v}.pt")
     assert pipeline.checkpoint_paths(models)["bass"].stem == "shared_gated"
     mixture = tmp_path / "mix.wav"
-    monkeypatch.setattr(pipeline, "separate", lambda *a: {s: Path(s) for s in TARGET_STEMS})
+    options = []
+    def separate(*args, **kwargs):
+        options.append(kwargs)
+        names = list(TARGET_STEMS) + (["bass_rescue"] if kwargs["rescue_bass"] else [])
+        return {s: Path(s) for s in names}
+    monkeypatch.setattr(pipeline, "separate", separate)
     calls = []
-    def transcribe(audio, checkpoint, midi, stem=None, mixture=None):
+    def transcribe(audio, checkpoint, midi, stem=None, mixture=None, rescue_audio=None):
+        if options[-1]["rescue_bass"]:
+            assert rescue_audio == (Path("bass_rescue") if stem == "bass" else None)
         calls.append((checkpoint.stem, stem, mixture))
         return 0
     monkeypatch.setattr(pipeline, "transcribe_stem", transcribe)
@@ -32,8 +39,14 @@ def test_plain_pipeline_routes_conditioning_and_voice_filter(tmp_path, monkeypat
     monkeypatch.setattr(pipeline, "write_multitrack_midi", lambda *_: None)
     result = pipeline.transcribe_mix(mixture, models, tmp_path/"out", shared_variant="shared_plain")
     assert result["shared_variant"] == "shared_plain"
+    assert options == [dict(refine_instruments=True, rescue_bass=False)]
     assert calls == [("advanced", None, None) if s == "drums" else
                      ("shared_plain", s, mixture if s == "vocals" else None) for s in TARGET_STEMS]
+    other = pipeline.transcribe_mix(mixture, models, tmp_path/"out", refine_instruments=False,
+                                    rescue_bass=True)
+    assert not other["refine_instruments"] and other["rescue_audio"] == "bass_rescue"
+    assert options[-1] == dict(refine_instruments=False, rescue_bass=True)
+    assert "bass_rescue" not in other["stems"]
     (models / "shared_gated.pt").unlink()
     assert pipeline.checkpoint_paths(models)["bass"].stem == "shared_plain"
     with pytest.raises(FileNotFoundError):
