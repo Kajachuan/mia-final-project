@@ -12,7 +12,7 @@ import torch
 from .config import Config
 from .features import FEATURE_VERSION, drum_features, load_audio, pitch_features
 from .metrics import decode_drums, decode_notes, paper_voicing_gate
-from .model import build_transcriber, predict_in_chunks, recover_high_bass
+from .model import UpperBassAdapter, build_transcriber, predict_in_chunks, recover_high_bass
 from .stems import TARGET_STEMS
 from .vocals import reject_vocals, relative_db
 
@@ -27,6 +27,10 @@ def load_model(checkpoint_path: str, modified_ns: int, device_name: str):
     model = build_transcriber(saved.get("task", "pitched"), saved["variant"], cfg.pitches).to(device)
     if saved.get("stem") == "shared":
         model.pitch_offsets = {s: c["midi_min"] for s, c in saved["configs"].items()}
+    if "bass_adapter" in saved:
+        if saved["bass_adapter"] != UpperBassAdapter.VERSION or not getattr(model, "shared", False):
+            raise ValueError("Unsupported bass adapter checkpoint")
+        model.bass_adapter = UpperBassAdapter().to(device)
     model.load_state_dict(saved["model"])
     model.eval()
     return saved, model

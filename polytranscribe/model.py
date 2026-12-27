@@ -123,6 +123,32 @@ class FactorizedAttention(nn.Module):
         return time_tokens.reshape(batch, pitches, frames, channels).permute(0, 3, 1, 2)
 
 
+class UpperBassAdapter(nn.Module):
+    """Residual note and attack logits, confined to MIDI 68+ of the bass stem."""
+
+    VERSION = "bass_octaves_v1"
+    FIRST = 68
+
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(nn.Conv2d(3 * 64, 32, 1), nn.GELU(),
+                                 nn.Conv2d(32, 16, (1, 5), padding=(0, 2)), nn.GELU(),
+                                 nn.Conv2d(16, 2, 1))
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, hidden, note, onset, offset):
+        first = self.FIRST - offset
+        if not 24 <= first < note.shape[1]:
+            raise ValueError("Incompatible bass range for octave adapter")
+        # Align three hypotheses without shifting any labels or wrapping pitch rows.
+        cues = torch.cat([hidden[:, :, first-d:hidden.size(2)-d] for d in (0, 12, 24)], 1)
+        dn, da = self.net(cues).unbind(1)
+        upper = torch.sigmoid(torch.logit(note[:, first:], eps=1e-6) + dn)
+        return (torch.cat((note[:, :first], upper), 1),
+                torch.cat((onset[:, :first], onset[:, first:] + da), 1))
+
+
 class AdvancedPitchTranscriber(nn.Module):
     """Harmonic residual encoder, factorized attention, onset head, optional learned gate."""
 
@@ -134,6 +160,7 @@ class AdvancedPitchTranscriber(nn.Module):
         super().__init__()
         self.gated = gated
         self.shared = shared
+        self.bass_adapter = None
         self.input = nn.Conv2d(6, 64, 3, padding=1)
         if shared:
             self.pitch_offsets = {stem: limits[0] for stem, limits in PITCH_RANGES.items()}
@@ -177,6 +204,8 @@ class AdvancedPitchTranscriber(nn.Module):
         note = torch.sigmoid(self.note_head(note_input).squeeze(1))
         if self.gated:
             note = note * torch.sigmoid(self.gate(x[:, 3:6]).squeeze(1))
+        if stem == "bass" and self.bass_adapter is not None:
+            note, onset = self.bass_adapter(hidden, note, onset, self.pitch_offsets[stem])
         return note.clamp(1e-6, 1 - 1e-6), onset
 
 

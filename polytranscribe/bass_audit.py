@@ -3,7 +3,54 @@ import math
 from collections import Counter
 
 import numpy as np
-from scipy.signal import resample_poly
+from scipy.signal import correlate, find_peaks, resample_poly
+
+
+def periodic_pitch(samples, rate):
+    """Shortest strong period of a pitched excerpt, independent of the MIDI label."""
+    x = np.asarray(samples, dtype=np.float64)
+    x = x - x.mean()
+    if np.sqrt(np.mean(x*x)) < 1e-5:
+        return None
+    limit = min(len(x) // 3, math.ceil(rate / 25))
+    # Normalize both overlapping windows at each lag. Require three cycles.
+    power = np.r_[0., np.cumsum(x*x)]
+    lags = np.arange(limit+1)
+    norm = np.sqrt(power[len(x)-lags] * (power[-1] - power[lags]))
+    corr = correlate(x, x, mode="full", method="fft")[len(x)-1:len(x)+limit]
+    score = corr / np.maximum(norm, 1e-12)
+    peaks, _ = find_peaks(score, height=.75)
+    peaks = peaks[peaks >= rate / 1800]
+    if not len(peaks):
+        return None
+    lag = int(peaks[score[peaks] >= score[peaks].max() - .04][0])
+    a, b, c = score[lag-1:lag+2]
+    lag += .5 * (a-c) / (a-2*b+c) if a-2*b+c else 0.
+    return 69. + 12. * math.log2(rate / lag / 440.)
+
+
+def source_octaves(signal, rate, events):
+    """Separate controls from high notes and reject overlap within this source."""
+    results = {"high": Counter(), "regular": Counter()}
+    for start, stop, pitch in events:
+        votes = results["high" if pitch >= 68 else "regular"]
+        if sum(a < stop and b > start for a, b, _ in events) != 1:
+            votes["overlap"] += 1
+            continue
+        left = max(0., start) + .025
+        right = min(left + .35, stop - .01)
+        if right - left < .08:
+            votes["short"] += 1
+            continue
+        fundamental = periodic_pitch(signal[round(left*rate):round(right*rate)], rate)
+        if fundamental is None:
+            votes["uncertain"] += 1
+            continue
+        delta = fundamental - pitch
+        octave = 12 * round(delta / 12)
+        key = str(octave) if abs(octave) <= 24 and abs(delta-octave) <= .5 else "other"
+        votes[key] += 1
+    return {k: dict(v) for k, v in results.items()}
 
 
 def activation_counts(reference, probabilities, cfg, threshold, decoder):
