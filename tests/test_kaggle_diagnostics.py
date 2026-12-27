@@ -36,18 +36,23 @@ def test_report_checks_reference_totals(tmp_path):
     common = dict(test=None, epochs=epochs)
 
     def panel(n):
-        return {k: dict(high=dict(tp=0, fn=n), overall=dict(f1=.7), high_onset=dict(f1=0))
-                for k in ("baseline", "recovered")}
+        return {k: dict(high=dict(tp=0, fp=0, fn=n), overall=dict(f1=.7), high_onset=dict(f1=0))
+                for k in ("baseline", "half_speed", "guarded")}
 
-    low = dict(original_reference=panel(403), reviewed_reference=panel(390))
+    low = dict(original_reference=panel(403), reviewed_reference=panel(351),
+               paired_estimated=panel(351), paired_isolated=dict(baseline=panel(351)["baseline"]),
+               negative_clips=258, negative_fp=dict.fromkeys(panel(0), 0), paired_clips=13,
+               activation=dict.fromkeys(("baseline", "half_speed", "isolated"), dict(high=351)))
     voice = dict(instrumental=dict(clips=270), expanded={str(x): dict(
         mixes=32, after=dict(f1=.4), blocked=0) for x in (0, -6, -12, -18)})
     instruments = dict(clips=270, si_sdr_db=dict(median_paired_delta=.2),
                        scores={arm: dict.fromkeys(epochs, dict(f1=.2))
                                for arm in ("baseline", "refined")})
-    write_json(tmp_path / "bass.json", dict(**common, clips=270, source_audit={},
+    write_json(tmp_path / "bass.json", dict(**common, clips=270, source_audit={}, levels={},
                                              results=dict.fromkeys(epochs, low)))
-    write_json(tmp_path / "bass_stress.json", dict(**common, results=dict.fromkeys(epochs, panel(101))))
+    extra = dict(**common, results=dict.fromkeys(epochs, panel(101)), crops=list(range(10)),
+                 reviewed_results=dict.fromkeys(epochs, panel(90)))
+    write_json(tmp_path / "bass_stress.json", extra)
     write_json(tmp_path / "vocals.json", dict(**common, unique_recordings=4, mixes=144,
                                                results=dict.fromkeys(epochs, voice)))
     write_json(tmp_path / "instruments.json", dict(**common, guitar=instruments, piano=instruments))
@@ -55,6 +60,8 @@ def test_report_checks_reference_totals(tmp_path):
     exec(script, ns)
     report = read_json(tmp_path / "summary.json")
     assert report["complete"] and report["test"] is None
-    write_json(tmp_path / "bass_stress.json", dict(**common, results=dict.fromkeys(epochs, panel(50))))
+    assert report["models"]["shared_gated"]["bass"]["aislada"]["baseline"]["high"]["fn"] == 351
+    extra["results"]["shared_plain"]["guarded"]["high"]["fn"] = 50
+    write_json(tmp_path / "bass_stress.json", extra)
     with pytest.raises(ValueError):
         exec(script, ns)
