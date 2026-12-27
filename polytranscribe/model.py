@@ -149,6 +149,34 @@ class UpperBassAdapter(nn.Module):
                 torch.cat((onset[:, :first], onset[:, first:] + da), 1))
 
 
+class MixBassAdapter(nn.Module):
+    """Fuse aligned mix and bass spectra with the frozen native bass encoder."""
+
+    VERSION = "bass_mix_v2"
+    FIRST = 68
+
+    def __init__(self):
+        super().__init__()
+        self.local = nn.Sequential(nn.Conv2d(20, 32, 3, padding=1),
+                                   nn.GroupNorm(8, 32), nn.GELU(),
+                                   ResidualBlock(32, 1), ResidualBlock(32, 4))
+        self.context = nn.Conv2d(64, 16, 1)
+        self.head = nn.Sequential(nn.Conv2d(3*48, 48, 1), nn.GELU(),
+                                  ResidualBlock(48, 2), nn.Conv2d(48, 2, 1))
+        nn.init.constant_(self.head[-1].bias, -4.)
+
+    def forward(self, hidden, note, onset, offset, acoustic):
+        first = self.FIRST - offset
+        if not 24 <= first < note.shape[1]:
+            raise ValueError("Incompatible bass pitch range")
+        context = torch.cat((self.local(acoustic), self.context(hidden)), dim=1)
+        aligned = torch.cat([context[:, :, first-d:context.size(2)-d] for d in (0, 12, 24)], 1)
+        # A new head can recover notes even when Demucs drove native scores to zero.
+        high, attacks = self.head(aligned).unbind(1)
+        return (torch.cat((note[:, :first], high.sigmoid()), 1),
+                torch.cat((onset[:, :first], attacks), 1))
+
+
 class AdvancedPitchTranscriber(nn.Module):
     """Harmonic residual encoder, factorized attention, onset head, optional learned gate."""
 
@@ -183,8 +211,11 @@ class AdvancedPitchTranscriber(nn.Module):
             )
 
     def forward(self, x: torch.Tensor, stem: str | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        if x.ndim != 4 or x.shape[1] != 10:
-            raise ValueError("Expected ten pitch-aligned feature maps")
+        mixed = stem == "bass" and isinstance(self.bass_adapter, MixBassAdapter)
+        if x.ndim != 4 or x.shape[1] != (30 if mixed else 10):
+            raise ValueError("Expected native pitch maps and, for mixed bass, two acoustic views")
+        if mixed:
+            x, acoustic = x.split((10, 20), dim=1)
         encoded = self.input(x[:, self.CANDIDATE_CHANNELS])
         if self.shared:
             if stem not in self.STEMS:
@@ -204,7 +235,9 @@ class AdvancedPitchTranscriber(nn.Module):
         note = torch.sigmoid(self.note_head(note_input).squeeze(1))
         if self.gated:
             note = note * torch.sigmoid(self.gate(x[:, 3:6]).squeeze(1))
-        if stem == "bass" and self.bass_adapter is not None:
+        if mixed:
+            note, onset = self.bass_adapter(hidden, note, onset, self.pitch_offsets[stem], acoustic)
+        elif stem == "bass" and self.bass_adapter is not None:
             note, onset = self.bass_adapter(hidden, note, onset, self.pitch_offsets[stem])
         return note.clamp(1e-6, 1 - 1e-6), onset
 

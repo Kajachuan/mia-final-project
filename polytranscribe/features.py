@@ -1,5 +1,7 @@
 """Pitch-aligned spectral and Mel/chroma evidence for two transcription branches."""
 
+from dataclasses import replace
+
 import numpy as np
 import scipy.signal
 import soundfile as sf
@@ -80,6 +82,15 @@ def pitch_features(audio: torch.Tensor, cfg: Config, device: torch.device) -> np
                             *harmonic_maps.unbind(0)]).log1p()
     features = (features - features.mean()) / features.std().clamp_min(1e-4)
     return features.cpu().numpy().astype(np.float16)
+
+
+def bass_views(bass, mix, cfg, device, shift):
+    """Sample both waveforms on the same acoustic grid, indexed by output MIDI row."""
+    if shift not in (-12, 0) or bass.ndim != 1 or mix.ndim != 1 or abs(len(bass)-len(mix)) > 1:
+        raise ValueError("Expected aligned mono bass and mixture with shift 0 or -12")
+    acoustic = replace(cfg, midi_min=cfg.midi_min+shift, midi_max=cfg.midi_max+shift)
+    mix = torch.nn.functional.pad(mix[:len(bass)], (0, max(0, len(bass)-len(mix))))
+    return np.concatenate([pitch_features(signal, acoustic, device) for signal in (bass, mix)])
 
 
 def drum_features(audio: torch.Tensor, cfg: Config, device: torch.device) -> np.ndarray:

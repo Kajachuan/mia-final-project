@@ -41,7 +41,8 @@ def test_plain_pipeline_routes_conditioning_and_voice_filter(tmp_path, monkeypat
     assert result["shared_variant"] == "shared_plain"
     assert options == [dict(refine_instruments=True, rescue_bass=False)]
     assert calls == [("advanced", None, None) if s == "drums" else
-                     ("shared_plain", s, mixture if s == "vocals" else None) for s in TARGET_STEMS]
+                     ("shared_plain", s, mixture if s in ("vocals", "bass") else None)
+                     for s in TARGET_STEMS]
     other = pipeline.transcribe_mix(mixture, models, tmp_path/"out", refine_instruments=False,
                                     rescue_bass=True)
     assert not other["refine_instruments"] and other["rescue_audio"] == "bass_rescue"

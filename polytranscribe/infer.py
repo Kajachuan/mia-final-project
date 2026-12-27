@@ -1,6 +1,7 @@
 """Transcribe one separated stem with its instrument-specific checkpoint."""
 
 import argparse
+from dataclasses import replace
 from collections import defaultdict, deque
 from functools import lru_cache
 from pathlib import Path
@@ -10,9 +11,10 @@ import soundfile as sf
 import torch
 
 from .config import Config
-from .features import FEATURE_VERSION, drum_features, load_audio, pitch_features
+from .features import FEATURE_VERSION, bass_views, drum_features, load_audio, pitch_features
 from .metrics import decode_drums, decode_notes, paper_voicing_gate
-from .model import UpperBassAdapter, build_transcriber, predict_in_chunks, recover_high_bass
+from .model import (MixBassAdapter, UpperBassAdapter, build_transcriber, predict_in_chunks,
+                    recover_high_bass)
 from .stems import TARGET_STEMS
 from .vocals import reject_vocals, relative_db
 
@@ -28,9 +30,14 @@ def load_model(checkpoint_path: str, modified_ns: int, device_name: str):
     if saved.get("stem") == "shared":
         model.pitch_offsets = {s: c["midi_min"] for s, c in saved["configs"].items()}
     if "bass_adapter" in saved:
-        if saved["bass_adapter"] != UpperBassAdapter.VERSION or not getattr(model, "shared", False):
+        adapters = {a.VERSION: a for a in (UpperBassAdapter, MixBassAdapter)}
+        kind = adapters.get(saved["bass_adapter"])
+        if kind is None or not getattr(model, "shared", False):
             raise ValueError("Unsupported bass adapter checkpoint")
-        model.bass_adapter = UpperBassAdapter().to(device)
+        if kind is MixBassAdapter and (saved.get("acoustic_shift") not in (0, -12)
+                                       or not 0 < saved.get("upper_threshold", 0) < 1):
+            raise ValueError("Incomplete mixed bass calibration")
+        model.bass_adapter = kind().to(device)
     model.load_state_dict(saved["model"])
     model.eval()
     return saved, model
@@ -128,6 +135,16 @@ def merge_upper_bass(base, candidates, onset, cfg, onset_threshold):
     return sorted(merged)
 
 
+def decode_mix_bass(note, attack, cfg, threshold, decoder, upper_threshold):
+    """Preserve native decoding below MIDI 68, including the original release rules."""
+    i = MixBassAdapter.FIRST - cfg.midi_min
+    lower = decode_notes(note[:i], attack[:i], cfg, threshold=threshold, **decoder)
+    upper = decode_notes(note[i:], attack[i:], replace(cfg, midi_min=MixBassAdapter.FIRST),
+                         threshold=upper_threshold, onset_threshold=.5,
+                         min_duration=decoder.get("min_duration", .07))
+    return sorted(lower + upper)
+
+
 def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
                     stem: str | None = None, *, mixture: Path | None = None,
                     high_bass: bool = False, rescue_audio: Path | None = None) -> int:
@@ -150,6 +167,9 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         cfg = Config(**saved["config"])
         threshold = saved["threshold"]
     task = saved.get("task", "pitched")
+    mixed = stem == "bass" and saved.get("bass_adapter") == MixBassAdapter.VERSION
+    if mixed and (mixture is None or high_bass or rescue_audio is not None):
+        raise ValueError("This bass adapter requires the original mixture and native separation")
     if high_bass and rescue_audio is not None:
         raise ValueError("Choose only one bass experiment")
     if (high_bass or rescue_audio is not None) and (not shared or stem != "bass"):
@@ -164,6 +184,9 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         audio = load_audio(audio_path, cfg)
         features = drum_features(audio, cfg, device) if task == "drums" else pitch_features(audio, cfg, device)
         x = torch.from_numpy(features.astype("float32"))[None]
+        if mixed:
+            views = bass_views(audio, load_audio(mixture, cfg), cfg, device, saved["acoustic_shift"])
+            x = torch.cat((x, torch.from_numpy(views)[None].float()), dim=1)
         note, onset = predict_in_chunks(model, x, device, stem=stem if shared else None)
         if high_bass:
             note, onset = recover_high_bass(model, x, device, cfg, note, onset)
@@ -172,10 +195,15 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
             if task == "drums":
                 raise ValueError("The harmonic voicing gate is not defined for drums")
             note_prob = paper_voicing_gate(note_prob, x[0].numpy())
-        events = (decode_drums(note_prob, cfg, threshold=threshold)
-                  if task == "drums" else
-                  decode_notes(note_prob, torch.sigmoid(onset[0]).cpu().numpy(),
-                               cfg, threshold=threshold, **saved.get("decoders", {}).get(stem, {})))
+        decoder = saved.get("decoders", {}).get(stem, {})
+        if task == "drums":
+            events = decode_drums(note_prob, cfg, threshold=threshold)
+        elif mixed:
+            events = decode_mix_bass(note_prob, onset[0].sigmoid().numpy(), cfg, threshold,
+                                     decoder, saved["upper_threshold"])
+        else:
+            events = decode_notes(note_prob, onset[0].sigmoid().cpu().numpy(),
+                                  cfg, threshold=threshold, **decoder)
         if rescue_audio is not None:
             alternate = load_audio(rescue_audio, cfg)
             if abs(len(audio) - len(alternate)) > 1:
@@ -198,7 +226,7 @@ def main() -> None:
     parser.add_argument("--midi", type=Path, required=True)
     parser.add_argument("--stem", choices=TARGET_STEMS,
                         help="Required for a shared pitched checkpoint")
-    parser.add_argument("--mixture", type=Path, help="Original mix for the vocal level check")
+    parser.add_argument("--mixture", type=Path, help="Original mix for vocal checks or mixed bass")
     parser.add_argument("--high-bass", action="store_true")
     args = parser.parse_args()
     count = transcribe_stem(args.audio, args.checkpoint, args.midi, args.stem,

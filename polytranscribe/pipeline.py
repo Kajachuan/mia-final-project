@@ -65,7 +65,8 @@ def transcribe_mix(audio: Path, models_root: Path, output_dir: Path, *,
             if alternate is not None and stem == "bass":
                 extra["rescue_audio"] = alternate
             note_counts[stem] = transcribe_stem(stems[stem], models[stem], midi_path, stem,
-                                               mixture=audio if stem == "vocals" else None, **extra)
+                                               mixture=audio if stem in ("vocals", "bass") else None,
+                                               **extra)
         else:
             note_counts[stem] = transcribe_stem(stems[stem], models[stem], midi_path)
         estimated[stem] = midi_events(midi_path)
