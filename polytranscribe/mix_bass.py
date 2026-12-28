@@ -14,7 +14,7 @@ from .diagnose_full import Frozen, VARIANTS, aggregate, bass_metrics, read_json,
 from .features import FEATURE_VERSION
 from .infer import decode_mix_bass
 from .metrics import matched_notes
-from .model import MixBassAdapter, predict_in_chunks
+from .model import MixBassAdapter, MultitrackBassAdapter, predict_in_chunks
 from .prepare_mix_bass import SOURCE, disjoint, high_groups
 from .train import atomic_torch_save, should_stop
 
@@ -24,10 +24,12 @@ CUTS = (.35, .5, .65, .8, .9, .97)
 SHIFTS = (0, -12)
 
 
-def check_plan(output):
+def check_plan(output, *, multitrack=False):
     splits = {}
     for split in ("train", "val"):
         report = read_json(output / f"{split}.json")
+        if report.get("multitrack") != (MultitrackBassAdapter.VERSION if multitrack else None):
+            raise ValueError("Wrong pilot feature layout")
         if (report["split"] != split or report["source_version"] != SOURCE
                 or report["feature_version"] != FEATURE_VERSION or report["test"] is not None):
             raise ValueError("Invalid data provenance")
@@ -56,11 +58,15 @@ def check_plan(output):
         raise ValueError("Cross-split song")
     groups = {g: [k for k, r in val.items() if r["group"] == g]
               for g in ("main", "stress", "extended", "controls")}
-    groups["isolated"] = [k for k in groups["main"] if val[k]["paired"]]
+    if multitrack:
+        if any(r["clean_target"] for r in val.values()):
+            raise ValueError("Clean supervision is restricted to training")
+    else:
+        groups["isolated"] = [k for k in groups["main"] if val[k]["paired"]]
     if (sum(r["group"] == "main" for r in train.values()) != 256 or len(train) <= 256
             or len(groups["main"]) != 270 or len(groups["stress"]) != 10
             or not groups["extended"] or not groups["controls"]
-            or sum(val[k]["high"] for k in groups["isolated"]) != 351):
+            or sum(val[k]["high"] for k in groups.get("isolated", groups["main"])) != 351):
         raise ValueError("Missing pilot panel")
     return train, groups
 

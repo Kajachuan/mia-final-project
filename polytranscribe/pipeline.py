@@ -8,6 +8,7 @@ import torch
 
 from .bass_verifier import INSTRUMENTS, INSTRUMENT_VERSION
 from .infer import midi_events, transcribe_stem, write_multitrack_midi
+from .model import MultitrackBassAdapter
 from .separate import MODEL, separate
 from .stems import TARGET_STEMS
 
@@ -63,7 +64,11 @@ def transcribe_mix(audio: Path, models_root: Path, output_dir: Path, *,
     order = TARGET_STEMS
     predictions = None
     if shared:
-        verifier = torch.load(models["bass"], map_location="cpu", weights_only=True).get("bass_verifier")
+        payload = torch.load(models["bass"], map_location="cpu", weights_only=True)
+        verifier = payload.get("bass_verifier")
+        multitrack = payload.get("bass_adapter") == MultitrackBassAdapter.VERSION
+        if multitrack and not refine_instruments:
+            raise ValueError("The multitrack bass detector requires refined estimates")
         if verifier and verifier["version"] == INSTRUMENT_VERSION:
             predictions = {}
             order = tuple(s for s in TARGET_STEMS if s != "bass") + ("bass",)
@@ -71,6 +76,8 @@ def transcribe_mix(audio: Path, models_root: Path, output_dir: Path, *,
         midi_path = output_dir / f"{stem}.mid"
         if stem != "drums" and shared:
             extra = {"high_bass": True} if high_bass and stem == "bass" else {}
+            if multitrack and stem == "bass":
+                extra["instrument_audio"] = stems
             if alternate is not None and stem == "bass":
                 extra["rescue_audio"] = alternate
             if predictions is not None and stem in (*INSTRUMENTS, "bass"):

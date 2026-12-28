@@ -93,6 +93,36 @@ def bass_views(bass, mix, cfg, device, shift):
     return np.concatenate([pitch_features(signal, acoustic, device) for signal in (bass, mix)])
 
 
+CONTEXT_STEMS = ("guitar", "piano", "other")
+ACOUSTIC_MAPS = (0, 1, 2, 6, 7, 8, 9)
+CLEAN_MAPS = (0, 6, 7, 8, 9)
+
+
+def shifted_spectrum(signal, samples, cfg, device, channels):
+    """Index the sounding octave by its original MIDI label. Allow resampling roundoff."""
+    if signal.ndim != 1 or abs(len(signal) - samples) > 1:
+        raise ValueError("Unaligned multitrack audio")
+    signal = torch.nn.functional.pad(signal, (0, samples - len(signal)))
+    grid = replace(cfg, midi_min=cfg.midi_min-12, midi_max=cfg.midi_max-12)
+    return pitch_features(signal, grid, device)[list(channels)]
+
+
+def multitrack_views(bass, mix, stems, cfg, device, native=None):
+    """Same five estimated/mixture signals at training and deployment. No clean input."""
+    if any(s not in stems for s in CONTEXT_STEMS):
+        raise ValueError("Missing guitar, piano or other estimate")
+    if native is None:
+        native = pitch_features(bass, cfg, device)
+    if native.shape[:2] != (10, cfg.pitches):
+        raise ValueError("Unexpected native maps")
+    signals = (bass, mix, *(stems[s] for s in CONTEXT_STEMS))
+    parts = [shifted_spectrum(s, len(bass), cfg, device, ACOUSTIC_MAPS) for s in signals]
+    result = np.concatenate([native, *parts])
+    if not np.isfinite(result).all():
+        raise ValueError("Invalid multitrack features")
+    return result
+
+
 def drum_features(audio: torch.Tensor, cfg: Config, device: torch.device) -> np.ndarray:
     """Log Mel energy for transient drum classification: [1, mel_band, time]."""
     audio = audio.to(device)

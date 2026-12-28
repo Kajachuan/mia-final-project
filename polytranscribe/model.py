@@ -153,6 +153,7 @@ class MixBassAdapter(nn.Module):
     """Fuse aligned mix and bass spectra with the frozen native bass encoder."""
 
     VERSION = "bass_mix_v2"
+    CHANNELS = 20
     FIRST = 68
 
     def __init__(self):
@@ -174,6 +175,49 @@ class MixBassAdapter(nn.Module):
         # A new head can recover notes even when Demucs drove native scores to zero.
         high, attacks = self.head(aligned).unbind(1)
         return (torch.cat((note[:, :first], high.sigmoid()), 1),
+                torch.cat((onset[:, :first], attacks), 1))
+
+
+class MultitrackBassAdapter(nn.Module):
+    """Localize bass harmonics across stems before predicting activity and transients."""
+
+    VERSION = "bass_multitrack_v1"
+    FIRST = 68
+    CHANNELS = 35
+
+    def __init__(self):
+        super().__init__()
+        self.context = nn.Conv2d(64, 16, 1)
+        self.fuse = nn.Sequential(nn.Conv2d(self.CHANNELS + 16, 48, 3, padding=1),
+                                  nn.GroupNorm(8, 48), nn.GELU(), ResidualBlock(48, 1),
+                                  ResidualBlock(48, 4))
+        self.octaves = nn.Sequential(nn.Conv2d(3*48, 48, 1), nn.GELU(), ResidualBlock(48, 2))
+        self.clean = nn.Conv2d(48, 5, 1)
+        self.attack = nn.Sequential(nn.Conv2d(53*2, 32, (1, 5), padding=(0, 2)),
+                                    nn.GELU(), nn.Conv2d(32, 1, 1))
+        self.activity = nn.Sequential(nn.Conv2d(54, 32, 3, padding=1), nn.GELU(),
+                                      ResidualBlock(32, 4), nn.Conv2d(32, 1, 1))
+        for head in (self.attack, self.activity):
+            nn.init.constant_(head[-1].bias, -4.)
+
+    def upper(self, hidden, acoustic, offset):
+        first = self.FIRST - offset
+        if not 24 <= first < hidden.size(2):
+            raise ValueError("Incompatible bass pitch range")
+        local = self.fuse(torch.cat((self.context(hidden), acoustic), 1))
+        aligned = torch.cat([local[:, :, first-d:local.size(2)-d] for d in (0, 12, 24)], 1)
+        fused = self.octaves(aligned)
+        clean = self.clean(fused)
+        cues = torch.cat((fused, clean), 1)
+        delta = torch.diff(cues, dim=-1, prepend=cues[..., :1])
+        attack = self.attack(torch.cat((cues, delta), 1))
+        activity = self.activity(torch.cat((cues, attack.sigmoid()), 1))
+        return activity.squeeze(1), attack.squeeze(1), clean
+
+    def forward(self, hidden, note, onset, offset, acoustic):
+        first = self.FIRST - offset
+        logits, attacks, _ = self.upper(hidden, acoustic, offset)
+        return (torch.cat((note[:, :first], logits.sigmoid()), 1),
                 torch.cat((onset[:, :first], attacks), 1))
 
 
@@ -210,12 +254,7 @@ class AdvancedPitchTranscriber(nn.Module):
                 nn.Conv2d(32, 1, 1),
             )
 
-    def forward(self, x: torch.Tensor, stem: str | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        mixed = stem == "bass" and isinstance(self.bass_adapter, MixBassAdapter)
-        if x.ndim != 4 or x.shape[1] != (30 if mixed else 10):
-            raise ValueError("Expected native pitch maps and, for mixed bass, two acoustic views")
-        if mixed:
-            x, acoustic = x.split((10, 20), dim=1)
+    def encode_pitch(self, x, stem):
         encoded = self.input(x[:, self.CANDIDATE_CHANNELS])
         if self.shared:
             if stem not in self.STEMS:
@@ -235,6 +274,16 @@ class AdvancedPitchTranscriber(nn.Module):
         note = torch.sigmoid(self.note_head(note_input).squeeze(1))
         if self.gated:
             note = note * torch.sigmoid(self.gate(x[:, 3:6]).squeeze(1))
+        return hidden, note, onset
+
+    def forward(self, x: torch.Tensor, stem: str | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        mixed = stem == "bass" and isinstance(self.bass_adapter, (MixBassAdapter, MultitrackBassAdapter))
+        extra = self.bass_adapter.CHANNELS if mixed else 0
+        if x.ndim != 4 or x.shape[1] != 10 + extra:
+            raise ValueError("Expected native pitch maps and matching acoustic views")
+        if mixed:
+            x, acoustic = x.split((10, extra), dim=1)
+        hidden, note, onset = self.encode_pitch(x, stem)
         if mixed:
             note, onset = self.bass_adapter(hidden, note, onset, self.pitch_offsets[stem], acoustic)
         elif stem == "bass" and self.bass_adapter is not None:

@@ -7,15 +7,17 @@ from functools import lru_cache
 from pathlib import Path
 
 import mido
+import numpy as np
 import soundfile as sf
 import torch
 
 from .config import Config
 from .bass_verifier import INSTRUMENTS, INSTRUMENT_VERSION, predict_instrument, verify
-from .features import FEATURE_VERSION, bass_views, drum_features, load_audio, pitch_features
+from .features import (CONTEXT_STEMS, FEATURE_VERSION, bass_views, drum_features, load_audio,
+                       multitrack_views, pitch_features)
 from .metrics import decode_drums, decode_notes, paper_voicing_gate
-from .model import (MixBassAdapter, UpperBassAdapter, build_transcriber, predict_in_chunks,
-                    recover_high_bass)
+from .model import (MixBassAdapter, MultitrackBassAdapter, UpperBassAdapter, build_transcriber,
+                    predict_in_chunks, recover_high_bass)
 from .stems import TARGET_STEMS
 from .vocals import reject_vocals, relative_db
 
@@ -33,13 +35,17 @@ def load_model(checkpoint_path: str, modified_ns: int, device_name: str):
     if "bass_verifier" in saved and saved.get("bass_adapter") != MixBassAdapter.VERSION:
         raise ValueError("A bass verifier requires a mixture adapter")
     if "bass_adapter" in saved:
-        adapters = {a.VERSION: a for a in (UpperBassAdapter, MixBassAdapter)}
+        adapters = {a.VERSION: a for a in (UpperBassAdapter, MixBassAdapter, MultitrackBassAdapter)}
         kind = adapters.get(saved["bass_adapter"])
         if kind is None or not getattr(model, "shared", False):
             raise ValueError("Unsupported bass adapter checkpoint")
         if kind is MixBassAdapter and (saved.get("acoustic_shift") not in (0, -12)
                                        or not 0 < saved.get("upper_threshold", 0) < 1):
             raise ValueError("Incomplete mixed bass calibration")
+        if kind is MultitrackBassAdapter and (saved.get("acoustic_shift") != -12
+                or not 0 < saved.get("upper_threshold", 0) < 1
+                or not 0 < saved.get("upper_attack_threshold", 0) < 1):
+            raise ValueError("Incomplete multitrack calibration")
         model.bass_adapter = kind().to(device)
     model.load_state_dict(saved["model"])
     model.eval()
@@ -148,6 +154,53 @@ def decode_mix_bass(note, attack, cfg, threshold, decoder, upper_threshold):
     return sorted(lower + upper)
 
 
+def attack_peaks(row, threshold):
+    """One peak per contiguous attack, including regions that touch an excerpt edge."""
+    edges = np.diff(np.r_[False, row >= threshold, False].astype(int))
+    return [int(a + np.argmax(row[a:b])) for a, b in np.flatnonzero(edges).reshape(-1, 2)]
+
+
+def decode_upper(note, attack, cfg, activity_cut, attack_cut):
+    """Decode MIDI 68+ from attack peaks backed by sustained activity, per pitch."""
+    hop = cfg.frame_seconds
+    minimum = max(1, round(.06 / hop))
+    lag = round(.045 / hop)
+    gap = round(.035 / hop)
+    events = []
+    for i in np.flatnonzero((attack >= attack_cut).any(1)):
+        level = note[i]
+        strong = level >= activity_cut
+        support = level >= .6 * activity_cut
+        # Fill short gaps, then find the next release after each attack.
+        gaps = np.flatnonzero(np.diff(np.r_[True, support, True].astype(int))).reshape(-1, 2)
+        for a, b in gaps:
+            if a > 0 and b < len(level) and b-a <= gap:
+                support[a:b] = True
+        releases = np.flatnonzero(np.r_[~support, True])
+        starts = []
+        for peak in attack_peaks(attack[i], attack_cut):
+            if starts and peak - starts[-1][0] < minimum:
+                continue
+            above = np.flatnonzero(strong[peak:peak+lag+1])
+            if not len(above):
+                continue
+            first = peak + int(above[0])
+            end = int(releases[np.searchsorted(releases, first)])
+            if end - first >= minimum:
+                starts.append((peak, end))
+        for j, (start, end) in enumerate(starts):
+            if j+1 < len(starts):
+                end = min(end, starts[j+1][0])
+            events.append((start*hop, end*hop, int(i)+MultitrackBassAdapter.FIRST))
+    return sorted(events)
+
+
+def decode_multitrack(note, attack, cfg, threshold, decoder, activity_cut, attack_cut):
+    first = MultitrackBassAdapter.FIRST - cfg.midi_min
+    lower = decode_notes(note[:first], attack[:first], cfg, threshold=threshold, **decoder)
+    return sorted(lower + decode_upper(note[first:], attack[first:], cfg, activity_cut, attack_cut))
+
+
 def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
                     stem: str | None = None, *, mixture: Path | None = None,
                     high_bass: bool = False, rescue_audio: Path | None = None,
@@ -171,10 +224,13 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         cfg = Config(**saved["config"])
         threshold = saved["threshold"]
     task = saved.get("task", "pitched")
-    mixed = stem == "bass" and saved.get("bass_adapter") == MixBassAdapter.VERSION
+    multi = stem == "bass" and saved.get("bass_adapter") == MultitrackBassAdapter.VERSION
+    mixed = multi or (stem == "bass" and saved.get("bass_adapter") == MixBassAdapter.VERSION)
     contextual = mixed and saved.get("bass_verifier", {}).get("version") == INSTRUMENT_VERSION
     if mixed and (mixture is None or high_bass or rescue_audio is not None):
         raise ValueError("This bass adapter requires the original mixture and native separation")
+    if multi and (not instrument_audio or any(not instrument_audio.get(s) for s in CONTEXT_STEMS)):
+        raise ValueError("This bass adapter requires aligned guitar, piano and other estimates")
     if contextual and instrument_predictions is None:
         if instrument_audio is None or any(not instrument_audio.get(s) for s in INSTRUMENTS):
             raise ValueError("This verifier requires aligned guitar and piano stems")
@@ -198,7 +254,11 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         audio = load_audio(audio_path, cfg)
         features = drum_features(audio, cfg, device) if task == "drums" else pitch_features(audio, cfg, device)
         x = torch.from_numpy(features.astype("float32"))[None]
-        if mixed:
+        if multi:
+            context = {s: load_audio(instrument_audio[s], cfg) for s in CONTEXT_STEMS}
+            maps = multitrack_views(audio, load_audio(mixture, cfg), context, cfg, device, features)
+            x = torch.from_numpy(maps)[None].float()
+        elif mixed:
             views = bass_views(audio, load_audio(mixture, cfg), cfg, device, saved["acoustic_shift"])
             x = torch.cat((x, torch.from_numpy(views)[None].float()), dim=1)
         note, onset = predict_in_chunks(model, x, device, stem=stem if shared else None)
@@ -214,6 +274,9 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
             instrument_predictions[stem] = (note_prob, onset[0].sigmoid().cpu().numpy(), cfg, threshold)
         if task == "drums":
             events = decode_drums(note_prob, cfg, threshold=threshold)
+        elif multi:
+            events = decode_multitrack(note_prob, onset[0].sigmoid().numpy(), cfg, threshold,
+                                       decoder, saved["upper_threshold"], saved["upper_attack_threshold"])
         elif mixed:
             attacks = onset[0].sigmoid().numpy()
             events = decode_mix_bass(note_prob, attacks, cfg, threshold, decoder, saved["upper_threshold"])
@@ -247,12 +310,12 @@ def main() -> None:
                         help="Required for a shared pitched checkpoint")
     parser.add_argument("--mixture", type=Path, help="Original mix for vocal checks or mixed bass")
     parser.add_argument("--high-bass", action="store_true")
-    for stem in INSTRUMENTS:
-        parser.add_argument("--"+stem, type=Path, help=f"Aligned {stem} estimate for bass verifier v2")
+    for stem in CONTEXT_STEMS:
+        parser.add_argument("--"+stem, type=Path, help=f"Aligned {stem} estimate for bass")
     args = parser.parse_args()
     count = transcribe_stem(args.audio, args.checkpoint, args.midi, args.stem,
                             mixture=args.mixture, high_bass=args.high_bass,
-                            instrument_audio={s: getattr(args, s) for s in INSTRUMENTS})
+                            instrument_audio={s: getattr(args, s) for s in CONTEXT_STEMS})
     print(f"Wrote {count} notes to {args.midi}")
 
 

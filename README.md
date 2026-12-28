@@ -36,6 +36,16 @@ En los informes de los modelos compartidos, `validation.vocals.note` incluye los
 
 Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggle/piloto_cinco_pistas.ipynb). Usa 20 piezas, 40 voces y una época. Evalúa solo en validación y reserva la prueba para la corrida definitiva. El [informe de revisión](docs/Revision_entrenamiento.md) detalla las pruebas locales y los cambios en las etiquetas y las particiones. Generá cachés nuevas y usá estados de entrenamiento del formato 3 para reanudar.
 
+### Quinto piloto de bajo agudo
+
+En Kaggle usá [piloto_bajo_multipista.ipynb](kaggle/piloto_bajo_multipista.ipynb) con dos T4, Internet, Slakh2100 y la salida original de la reanudación 731 (388183090). Cada GPU ajusta un detector sobre su modelo congelado, sin compuerta en la época 9 o con compuerta en la 12. Los pilotos intermedios quedan fuera de la inicialización.
+
+El detector combina el contexto del bajo con la mezcla y cuatro estimaciones de Demucs (bajo, guitarra, piano y resto). Busca evidencia acústica una octava por debajo de las etiquetas sin cambiar el MIDI. En recortes positivos de entrenamiento con fuentes completas, predice también la fundamental y cuatro armónicos del bajo aislado. La inferencia con `polytranscribe.pipeline` parte de una sola mezcla. Solo cambia las notas de bajo desde MIDI 68. Cada ataque necesita actividad sostenida y puede dividir repeticiones de la misma altura.
+
+Se reservan canciones de entrenamiento para elegir época y umbrales de ataque y actividad. Se usa F0,5 con penalización doble para falsos positivos en controles y parada temprana entre las épocas 3 y 5. El informe separa picos crudos, inicios de notas y notas completas. La validación compara cada candidato con su original y la prueba queda reservada.
+
+En `multitrack_bass/candidate/` se conserva cada candidato. En `selected/` solo se sustituye el original si se cumplen todos los criterios. El registro agudo debe alcanzar al menos 10 % de sensibilidad y F1 en el panel principal y mejorar el F1 agudo en el ampliado. El F1 global de bajo debe mantenerse o mejorar con las dos referencias, sin aumentar falsas detecciones agudas en los controles principales ni en los adicionales.
+
 ### Auditoría acústica y polifónica del bajo agudo
 
 Antes del quinto piloto, importá [auditoria_bajo_polifonia.ipynb](kaggle/auditoria_bajo_polifonia.ipynb) en Kaggle con Internet, dos T4, Slakh2100, la salida de la reanudación 731 (388183090) y la del cuarto piloto (389578890). La auditoría usa los dos originales y los pesos de `candidate/` del cuarto piloto. No modifica MIDI, pesos ni umbrales. Solo procesa validación y deja la prueba reservada.

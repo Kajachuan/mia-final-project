@@ -15,7 +15,9 @@ from .bass_verifier import INSTRUMENTS
 from .data import frame_targets
 from .diagnose_full import VARIANTS, inputs, read_json, write_json
 from .eval_slakh import audio_file
-from .features import FEATURE_VERSION, bass_views, pitch_features
+from .features import (CLEAN_MAPS, CONTEXT_STEMS, FEATURE_VERSION, bass_views,
+                       multitrack_views, pitch_features, shifted_spectrum)
+from .model import MultitrackBassAdapter
 from .prepare_bass_pilot import audit_sources, clipped, train_keys
 from .prepare_mixtures import clip_events, estimated_audio, excerpt_bounds, instrumental_events
 from .separate import MODEL, separate_waveform
@@ -136,8 +138,7 @@ def schedule(previous, slakh, split):
     return directory, plan
 
 
-def views(bass, mix, cfg, device, original=None):
-    """Store four aligned arrays once. Reuse the exact original input in the frozen network."""
+def align_cache(bass, mix, cfg, original):
     if abs(len(bass)-len(mix)) > 1:
         raise ValueError("Unaligned mixture")
     if original is not None:
@@ -148,6 +149,12 @@ def views(bass, mix, cfg, device, original=None):
                 raise ValueError("Unaligned cache")
             bass = torch.nn.functional.pad(bass, (0, 1 if delta == 1 else -1))
             mix = torch.nn.functional.pad(mix, (0, len(bass)-len(mix)))
+    return bass, mix
+
+
+def views(bass, mix, cfg, device, original=None):
+    """Store four aligned arrays once. Reuse the exact original input in the frozen network."""
+    bass, mix = align_cache(bass, mix, cfg, original)
     a = bass_views(bass, mix, cfg, device, 0)
     b = bass_views(bass, mix, cfg, device, -12)
     if original is not None:
@@ -161,7 +168,7 @@ def views(bass, mix, cfg, device, original=None):
 
 
 def prepare_one(directory, cache, work, separator, device, row, *, instruments=False,
-                observe_audio=None):
+                observe_audio=None, multitrack=False):
     name, group, song, pos = row
     cfg = config_for_stem("bass")
     track = directory / song.split("_")[1]
@@ -192,9 +199,9 @@ def prepare_one(directory, cache, work, separator, device, row, *, instruments=F
             raise ValueError(f"Historical labels differ in {song}")
         arrays["original"] = labels
     mix = estimated_audio(torch.from_numpy(audio.T.copy()), rate, cfg.sample_rate)
-    if instruments:
+    if instruments or multitrack:
         sources = separate_waveform(separator, audio, rate, device, refine_instruments=True)
-        for stem in INSTRUMENTS:
+        for stem in (INSTRUMENTS if instruments else ()):
             other = config_for_stem(stem)
             signal = estimated_audio(sources[stem], separator.samplerate, other.sample_rate)
             np.save(work / f"{name}_{stem}.npy", pitch_features(signal, other, device))
@@ -203,12 +210,25 @@ def prepare_one(directory, cache, work, separator, device, row, *, instruments=F
     if observe_audio is not None:
         observe_audio(audio, rate, sources, separator.samplerate)
     bass = estimated_audio(sources["bass"], separator.samplerate, cfg.sample_rate)
-    x = views(bass, mix, cfg, device, native)
+    if multitrack:
+        bass, mix = align_cache(bass, mix, cfg, native)
+        context = {s: estimated_audio(sources[s], separator.samplerate, cfg.sample_rate)
+                   for s in CONTEXT_STEMS}
+        x = multitrack_views(bass, mix, context, cfg, device, native)
+    else:
+        x = views(bass, mix, cfg, device, native)
     np.save(work / f"{name}.npy", x)
     if name.startswith("train_"):
         arrays["y"], arrays["onset"] = frame_targets(raw, x.shape[-1], cfg)
+        if multitrack and groups:
+            # A partial/silent source group cannot supervise the clean prediction.
+            _, signal = audit_sources(track, meta, (pos, len(audio), rate))
+            if signal is not None:
+                clean = estimated_audio(torch.from_numpy(signal[None]), rate, cfg.sample_rate)
+                target = shifted_spectrum(clean, len(bass), cfg, device, CLEAN_MAPS)
+                arrays["clean"] = target[:, MultitrackBassAdapter.FIRST-cfg.midi_min:]
     paired = False
-    if name.startswith("val_") and labels is not None and np.any(labels[:, 2] >= 68):
+    if not multitrack and name.startswith("val_") and labels is not None and np.any(labels[:, 2] >= 68):
         _, clean = audit_sources(track, meta, (pos, len(audio), rate))
         if clean is not None and raw:
             isolated = estimated_audio(torch.from_numpy(clean[None]), rate, cfg.sample_rate)
@@ -216,10 +236,11 @@ def prepare_one(directory, cache, work, separator, device, row, *, instruments=F
             paired = True
     np.savez(work / f"{name}.npz", **arrays)
     return dict(song=song, group=group, start=pos, frames=len(audio), rate=rate, paired=paired,
-                high=len(groups), mono=groups.count("mono"), poly=groups.count("poly"))
+                high=len(groups), mono=groups.count("mono"), poly=groups.count("poly"),
+                **({"clean_target": "clean" in arrays} if multitrack else {}))
 
 
-def prepare(previous, slakh, work, output, split, instruments=False):
+def prepare(previous, slakh, work, output, split, instruments=False, multitrack=False):
     directory, plan = schedule(previous, slakh, split)
     work.mkdir(exist_ok=True, parents=True)
     output.mkdir(exist_ok=True, parents=True)
@@ -229,7 +250,7 @@ def prepare(previous, slakh, work, output, split, instruments=False):
     rows = {}
     for i, item in enumerate(plan, 1):
         rows[item[0]] = prepare_one(directory, previous / "mixed_cache/bass", work,
-                                    separator, device, item, instruments=instruments)
+                                    separator, device, item, instruments=instruments, multitrack=multitrack)
         if i == 1 or i % 25 == 0:
             print("Mix features", split, i, "/", len(plan), flush=True)
     groups = {row["group"] for row in rows.values()}
@@ -239,9 +260,12 @@ def prepare(previous, slakh, work, output, split, instruments=False):
         summary[group] = dict(clips=len(members), songs=len({r["song"] for r in members}),
                               **{k: sum(r[k] for r in members) for k in ("high", "mono", "poly")})
     print("Mix data", split, summary, flush=True)
+    if multitrack:
+        print("Clean bass targets", split, sum(r["clean_target"] for r in rows.values()), flush=True)
     write_json(output / f"{split}.json", dict(split=split, source_version=SOURCE, test=None,
                feature_version=FEATURE_VERSION, tracks=rows, summary=summary,
-               instrument_maps=list(INSTRUMENTS) if instruments else []))
+               instrument_maps=list(INSTRUMENTS) if instruments else [],
+               **({"multitrack": MultitrackBassAdapter.VERSION} if multitrack else {})))
 
 
 if __name__ == "__main__":
@@ -249,5 +273,7 @@ if __name__ == "__main__":
     for key in ("previous", "slakh", "work", "output"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--split", choices=tuple(LIMITS), required=True)
-    parser.add_argument("--instruments", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--instruments", action="store_true")
+    mode.add_argument("--multitrack", action="store_true")
     prepare(**vars(parser.parse_args()))
