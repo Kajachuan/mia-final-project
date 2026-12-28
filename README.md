@@ -36,6 +36,16 @@ En los informes de los modelos compartidos, `validation.vocals.note` incluye los
 
 Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggle/piloto_cinco_pistas.ipynb). Usa 20 piezas, 40 voces y una época. Evalúa solo en validación y reserva la prueba para la corrida definitiva. El [informe de revisión](docs/Revision_entrenamiento.md) detalla las pruebas locales y los cambios en las etiquetas y las particiones. Generá cachés nuevas y usá estados de entrenamiento del formato 3 para reanudar.
 
+### Tercer piloto de bajo agudo con verificación por nota
+
+Importá [piloto_bajo_verificador.ipynb](kaggle/piloto_bajo_verificador.ipynb) en Kaggle con GPU e Internet. Adjuntá [Slakh2100](https://www.kaggle.com/datasets/alonhaviv/slakh2100), [los modelos originales](https://www.kaggle.com/code/kajachuan/mia-slakh-reanudacion-731/output?scriptVersionId=388183090) y [las propuestas del segundo piloto](https://www.kaggle.com/code/kajachuan/mia-bajo-agudo-piloto-2-mezcla/output?scriptVersionId=389077358). Las dos variantes cargan sus pesos originales de las épocas 9 y 12. Se compara cada tensor compartido y solo se importa del piloto anterior el adaptador congelado. Con dos GPU se procesa una variante por GPU.
+
+La auditoría reproduce los candidatos de 0 y −12 semitonos en los 270 recortes principales y registra si los recuentos difieren de la ejecución anterior. Las etiquetas de coincidencia temporal con guitarra o piano, octavas, armónicos, duplicados e inicio o final imprecisos pueden solaparse. Por sí solas no demuestran la causa de un error. Las referencias de otros instrumentos se usan exclusivamente en la auditoría.
+
+El verificador aprende a aceptar o rechazar las propuestas de −12 a partir de MIDI 68. Usa las probabilidades de nota y ataque, la duración, el contexto de otras alturas y los espectros del bajo y de la mezcla. Las propuestas sin emparejar en entrenamiento son ejemplos negativos. El umbral maximiza F0,5 en un 20 % de canciones de entrenamiento separadas por canción para el verificador. El adaptador congelado ya vio esas canciones en el segundo piloto. Los paneles de validación permiten evaluar el resultado con el umbral fijo. Este experimento reutiliza validación y conserva la partición de prueba para la evaluación final.
+
+En `verify_bass/`, cada JSON por variante contiene auditorías, particiones, calibración y resultados antes y después del filtro. `candidate/` guarda el verificador y `selected/` conserva el original salvo que aumenten los aciertos y F1 agudo sin más falsas alarmas en los controles ni pérdida de F1 total en las dos referencias principales. La inferencia de un candidato requiere el bajo separado y la mezcla alineada. El filtro deja intactas las notas inferiores a MIDI 68.
+
 ### Segundo piloto de bajo agudo con mezcla y Demucs
 
 Importá [piloto_bajo_mezcla.ipynb](kaggle/piloto_bajo_mezcla.ipynb) en Kaggle con GPU e Internet. Adjuntá [Slakh2100](https://www.kaggle.com/datasets/alonhaviv/slakh2100) y [los checkpoints completos 388183090](https://www.kaggle.com/code/kajachuan/mia-slakh-reanudacion-731/output?scriptVersionId=388183090). El notebook comprueba las épocas 9 y 12, el F1 de origen, la calibración y la caché. Con dos T4 se prepara una partición por GPU y luego se ajusta una arquitectura por GPU. La prueba permanece reservada.
