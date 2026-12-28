@@ -36,6 +36,17 @@ En los informes de los modelos compartidos, `validation.vocals.note` incluye los
 
 Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggle/piloto_cinco_pistas.ipynb). Usa 20 piezas, 40 voces y una época. Evalúa solo en validación y reserva la prueba para la corrida definitiva. El [informe de revisión](docs/Revision_entrenamiento.md) detalla las pruebas locales y los cambios en las etiquetas y las particiones. Generá cachés nuevas y usá estados de entrenamiento del formato 3 para reanudar.
 
+### Auditoría acústica y polifónica del bajo agudo
+
+Antes del quinto piloto, importá [auditoria_bajo_polifonia.ipynb](kaggle/auditoria_bajo_polifonia.ipynb) en Kaggle con Internet, dos T4, Slakh2100, la salida de la reanudación 731 (388183090) y la del cuarto piloto (389578890). La auditoría usa los dos originales y los pesos de `candidate/` del cuarto piloto. No modifica MIDI, pesos ni umbrales. Solo procesa validación y deja la prueba reservada.
+
+Cada GPU procesa una mitad de los 394 recortes con ambas variantes. Empieza por Track01659, Track01703, Track01793, Track01647 y Track01746. La carpeta `bass_polyphony/` contiene el resumen y siete CSV. Conservá los paneles por separado.
+
+- `notes.csv` identifica cada nota aguda por recorte e índice de referencia. Los tiempos son segundos respecto de `offset`. `sources.csv` vincula las fuentes originales con esa referencia. Un unísono puede aparecer más de una vez por fuente, aunque cuente una sola vez al evaluar.
+- `bands.csv` mide el nivel de pico en dB respecto de amplitud 1, sin normalización de pico, en la fuente, mezcla y salidas de Demucs. Compara −24, −12, 0 y +12 semitonos. En cada ventana Hann de 60 a 160 ms se excluyen los parciales compatibles con otra altura simultánea de la misma fuente, suponiendo una afinación común por fuente. Se exige fundamental y otro parcial por encima de −85 dB, con 9 dB de contraste local, sin subarmónico fuerte, al menos en la mitad de las ventanas. Se informa un desplazamiento solo si hay una hipótesis única. Los empates, las notas breves y las coincidencias armónicas quedan separados. La evidencia es orientativa. El nivel de una banda compartida no determina qué instrumento generó la señal.
+- `stages.csv` compara el original y, cuando existe el par, el bajo limpio. El adaptador registra actividad, ataque, coincidencia de altura e inicio, nota completa y decisión final. El ataque es una medición auxiliar. Los emparejamientos se recalculan uno a uno después de filtrar.
+- `proposals.csv` incluye puntaje, umbral, predicciones de guitarra y piano y coincidencias MIDI de los errores. `false_bands.csv` mide las bandas de las falsas alarmas finales. `checks.csv` contrasta los recuentos de cada etapa con el cuarto piloto. Si `pilot_reproduced` es falso, revisá las diferencias antes de comparar.
+
 ### Cuarto piloto de bajo agudo con predicciones de guitarra y piano
 
 Importá [piloto_bajo_instrumentos.ipynb](kaggle/piloto_bajo_instrumentos.ipynb) en Kaggle con GPU e Internet y las mismas tres entradas del tercer piloto. Las variantes sin compuerta y con compuerta parten de los checkpoints originales de las épocas 9 y 12. El adaptador congelado de −12 semitonos del segundo piloto propone las notas. El verificador del tercer piloto se vuelve a entrenar como control sobre las mismas propuestas y canciones. Ambos verificadores calibran sus umbrales por separado.

@@ -160,7 +160,8 @@ def views(bass, mix, cfg, device, original=None):
     return result
 
 
-def prepare_one(directory, cache, work, separator, device, row, *, instruments=False):
+def prepare_one(directory, cache, work, separator, device, row, *, instruments=False,
+                observe_audio=None):
     name, group, song, pos = row
     cfg = config_for_stem("bass")
     track = directory / song.split("_")[1]
@@ -199,6 +200,8 @@ def prepare_one(directory, cache, work, separator, device, row, *, instruments=F
             np.save(work / f"{name}_{stem}.npy", pitch_features(signal, other, device))
     else:
         sources = separate_waveform(separator, audio, rate, device)
+    if observe_audio is not None:
+        observe_audio(audio, rate, sources, separator.samplerate)
     bass = estimated_audio(sources["bass"], separator.samplerate, cfg.sample_rate)
     x = views(bass, mix, cfg, device, native)
     np.save(work / f"{name}.npy", x)
