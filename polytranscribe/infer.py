@@ -11,7 +11,7 @@ import soundfile as sf
 import torch
 
 from .config import Config
-from .bass_verifier import verify
+from .bass_verifier import INSTRUMENTS, INSTRUMENT_VERSION, predict_instrument, verify
 from .features import FEATURE_VERSION, bass_views, drum_features, load_audio, pitch_features
 from .metrics import decode_drums, decode_notes, paper_voicing_gate
 from .model import (MixBassAdapter, UpperBassAdapter, build_transcriber, predict_in_chunks,
@@ -150,7 +150,8 @@ def decode_mix_bass(note, attack, cfg, threshold, decoder, upper_threshold):
 
 def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
                     stem: str | None = None, *, mixture: Path | None = None,
-                    high_bass: bool = False, rescue_audio: Path | None = None) -> int:
+                    high_bass: bool = False, rescue_audio: Path | None = None,
+                    instrument_predictions=None, instrument_audio=None) -> int:
     """Apply a pitched or percussion model to its corresponding stem."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     saved, model = load_model(str(checkpoint.resolve()), checkpoint.stat().st_mtime_ns,
@@ -171,8 +172,18 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         threshold = saved["threshold"]
     task = saved.get("task", "pitched")
     mixed = stem == "bass" and saved.get("bass_adapter") == MixBassAdapter.VERSION
+    contextual = mixed and saved.get("bass_verifier", {}).get("version") == INSTRUMENT_VERSION
     if mixed and (mixture is None or high_bass or rescue_audio is not None):
         raise ValueError("This bass adapter requires the original mixture and native separation")
+    if contextual and instrument_predictions is None:
+        if instrument_audio is None or any(not instrument_audio.get(s) for s in INSTRUMENTS):
+            raise ValueError("This verifier requires aligned guitar and piano stems")
+        instrument_predictions = {}
+        for name in INSTRUMENTS:
+            other = Config(**saved["configs"][name])
+            maps = pitch_features(load_audio(instrument_audio[name], other), other, device)
+            instrument_predictions[name] = predict_instrument(
+                model, maps, device, name, other, saved["thresholds"][name])
     if high_bass and rescue_audio is not None:
         raise ValueError("Choose only one bass experiment")
     if (high_bass or rescue_audio is not None) and (not shared or stem != "bass"):
@@ -199,13 +210,16 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
                 raise ValueError("The harmonic voicing gate is not defined for drums")
             note_prob = paper_voicing_gate(note_prob, x[0].numpy())
         decoder = saved.get("decoders", {}).get(stem, {})
+        if stem in INSTRUMENTS and instrument_predictions is not None:
+            instrument_predictions[stem] = (note_prob, onset[0].sigmoid().cpu().numpy(), cfg, threshold)
         if task == "drums":
             events = decode_drums(note_prob, cfg, threshold=threshold)
         elif mixed:
             attacks = onset[0].sigmoid().numpy()
             events = decode_mix_bass(note_prob, attacks, cfg, threshold, decoder, saved["upper_threshold"])
             if "bass_verifier" in saved:
-                events = verify(events, x[0].numpy(), note_prob, attacks, cfg, saved["bass_verifier"])
+                events = verify(events, x[0].numpy(), note_prob, attacks, cfg,
+                                saved["bass_verifier"], instrument_predictions)
         else:
             events = decode_notes(note_prob, onset[0].sigmoid().cpu().numpy(),
                                   cfg, threshold=threshold, **decoder)
@@ -233,9 +247,12 @@ def main() -> None:
                         help="Required for a shared pitched checkpoint")
     parser.add_argument("--mixture", type=Path, help="Original mix for vocal checks or mixed bass")
     parser.add_argument("--high-bass", action="store_true")
+    for stem in INSTRUMENTS:
+        parser.add_argument("--"+stem, type=Path, help=f"Aligned {stem} estimate for bass verifier v2")
     args = parser.parse_args()
     count = transcribe_stem(args.audio, args.checkpoint, args.midi, args.stem,
-                            mixture=args.mixture, high_bass=args.high_bass)
+                            mixture=args.mixture, high_bass=args.high_bass,
+                            instrument_audio={s: getattr(args, s) for s in INSTRUMENTS})
     print(f"Wrote {count} notes to {args.midi}")
 
 

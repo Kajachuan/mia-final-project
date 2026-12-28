@@ -1,4 +1,4 @@
-"""Third Slakh pilot: original parents, frozen proposal adapter, train-only note filter."""
+"""Slakh pilots 3 and 4: train event filters on proposals from frozen models."""
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
@@ -12,7 +12,8 @@ from torch.nn import functional as F
 
 from .bass_false_positives import audit, labels
 from .bass_pilot import PARENTS, acceptable, compact
-from .bass_verifier import FIRST, VERSION, Verifier, features, filter_notes
+from .bass_verifier import (CONTEXT_WIDTH, FIRST, INSTRUMENTS, INSTRUMENT_VERSION, VERSION,
+                            Verifier, add_instruments, features, filter_notes, predict_instrument)
 from .diagnose_full import VARIANTS, Frozen, bass_metrics, read_json, write_json
 from .infer import decode_mix_bass
 from .metrics import matched_notes
@@ -33,6 +34,7 @@ class Clip:
     ref: list
     original: list | None
     x: torch.Tensor | None
+    frames: int | None = None
 
     def filtered(self, scores, threshold):
         return filter_notes(self.events, scores, threshold)
@@ -95,8 +97,26 @@ def predict(parent, work, keys, *, isolated=False, shift=None, cut=None):
         events = decode_mix_bass(note, attack, cfg, parent.saved["thresholds"]["bass"],
                                  parent.saved["decoders"]["bass"], cut)
         x = features(events, maps.numpy(), note, attack, cfg)
-        result[key] = Clip(events, ref, old, x)
+        result[key] = Clip(events, ref, old, x, note.shape[1])
     return result
+
+
+def extend_proposals(parent, work, clips):
+    """Append model outputs only. Isolated diagnostics use the same mixture companions."""
+    cfg = parent.cfg("bass")
+    for key, clip in clips.items():
+        if not len(clip.x):
+            clip.x = clip.x.new_empty((0, CONTEXT_WIDTH))
+            continue
+        if not clip.frames:
+            raise ValueError("Expected the bass prediction frame count")
+        predictions = {}
+        for stem in INSTRUMENTS:
+            maps = np.load(work / f"{key}_{stem}.npy")
+            predictions[stem] = predict_instrument(
+                parent.model, maps, parent.device, stem, parent.cfg(stem),
+                parent.saved["thresholds"][stem])
+        clip.x = add_instruments(clip.x, clip.events, predictions, cfg, clip.frames)
 
 
 def panel(clips, scores=None, cut=None, *, historical=False):
@@ -122,7 +142,7 @@ def fit(clips):
     print("Verifier fit", positives, "true and", negatives, "false proposals", flush=True)
     if not positives or not negatives or len(y) != len(x):
         raise ValueError("Verifier needs matched and unmatched training proposals")
-    net = Verifier()
+    net = Verifier(x.size(1))
     net.center.copy_(x.mean(0))
     net.scale.copy_(x.std(0).clamp_min(.01))
     optimizer = torch.optim.AdamW(net.parameters(), lr=.003, weight_decay=.02)
@@ -168,11 +188,14 @@ def calibrate(clips, scores):
     return best["cut"], grid
 
 
-def run(previous, proposals, slakh, work, output, variant):
+def run(previous, proposals, slakh, work, output, variant, instruments=False):
     training, groups = check_plan(output)
     metadata = {}
     for split in ("train", "val"):
-        rows = read_json(output / f"{split}.json")["tracks"]
+        manifest = read_json(output / f"{split}.json")
+        if instruments and manifest.get("instrument_maps") != list(INSTRUMENTS):
+            raise ValueError("Missing instrument estimates in the preparation stage")
+        rows = manifest["tracks"]
         if rows != read_json(proposals / f"{split}.json")["tracks"]:
             raise ValueError("Different excerpts from pilot 2")
         metadata.update(rows)
@@ -193,6 +216,7 @@ def run(previous, proposals, slakh, work, output, variant):
     report = dict(variant=variant, parent_version=SOURCE, parent_epoch=PARENTS[variant],
                   proposal_version=PILOT, complete=False, test=None, folds=folds,
                   baseline={}, proposal_audit={}, proposed={}, verified={}, verified_audit={})
+    report["verifier_version"] = INSTRUMENT_VERSION if instruments else VERSION
     path = output / f"{variant}.json"
     for group, keys in groups.items():
         clips = predict(parent, work, keys, isolated=group == "isolated")
@@ -225,21 +249,34 @@ def run(previous, proposals, slakh, work, output, variant):
 
     fit_data = propose(folds["fit"])
     report["fit_audit"] = audit(fit_data, metadata, slakh)
-    net, report["fit"] = fit(fit_data)
     calibration = propose(folds["calibration"])
+    if instruments:
+        # Matched control: reproduce pilot 3 on identical proposals, folds and seed.
+        control, report["control_fit"] = fit(fit_data)
+        control_cut, report["control_calibration"] = calibrate(calibration, score(control, calibration))
+        report.update(control_threshold=control_cut, without_instruments={})
+        print(variant, "frozen guitar and piano predictions", flush=True)
+        extend_proposals(parent, work, fit_data)
+        extend_proposals(parent, work, calibration)
+    net, report["fit"] = fit(fit_data)
     threshold, report["calibration"] = calibrate(calibration, score(net, calibration))
     report.update(threshold=threshold, proposal_cut=arm["cut"], proposal_shift=-12)
     print(variant, "calibrated threshold", threshold, flush=True)
     payload = dict(parent.saved, model=parent.model.state_dict(), parent_version=SOURCE,
                    pilot_epoch=arm["epoch"], proposal_version=PILOT, acoustic_shift=-12,
                    upper_threshold=arm["cut"], bass_adapter=MixBassAdapter.VERSION,
-                   bass_verifier=dict(version=VERSION, state=net.state_dict(), threshold=threshold))
+                   bass_verifier=dict(version=report["verifier_version"], state=net.state_dict(),
+                                      threshold=threshold))
     candidate = output / "candidate" / f"{variant}.pt"
     candidate.parent.mkdir(exist_ok=True)
     atomic_torch_save(payload, candidate)
     write_json(path, report)
     for group, keys in groups.items():
         clips = main if group == "main" else propose(keys, group == "isolated")
+        if instruments:
+            report["without_instruments"][group] = panel(
+                clips, score(control, clips), control_cut, historical=group == "main")
+            extend_proposals(parent, work, clips)
         scores = score(net, clips)
         raw = panel(clips, historical=group == "main")
         filtered = panel(clips, scores, threshold, historical=group == "main")
@@ -263,4 +300,5 @@ if __name__ == "__main__":
     for name in ("previous", "proposals", "slakh", "work", "output"):
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--variant", choices=VARIANTS, required=True)
+    parser.add_argument("--instruments", action="store_true")
     run(**vars(parser.parse_args()))

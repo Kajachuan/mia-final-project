@@ -3,12 +3,61 @@ import numpy as np
 import torch
 from torch import nn
 
-from .model import MixBassAdapter
+from .model import MixBassAdapter, predict_in_chunks
 
 
 FIRST = MixBassAdapter.FIRST
 VERSION = "bass_note_verifier_v1"
 WIDTH = 52
+INSTRUMENT_VERSION = "bass_note_verifier_v2"
+INSTRUMENTS = ("guitar", "piano")
+OFFSETS = (0, -12)
+CONTEXT_WIDTH = WIDTH + len(INSTRUMENTS)*len(OFFSETS)*5
+
+
+@torch.no_grad()
+def predict_instrument(model, maps, device, stem, cfg, threshold):
+    """Run the same frozen network and note/attack heads used at inference."""
+    if stem not in INSTRUMENTS or maps.ndim != 3 or maps.shape[:2] != (10, cfg.pitches):
+        raise ValueError("Invalid companion instrument maps")
+    x = torch.as_tensor(maps, dtype=torch.float32)
+    notes, onsets = predict_in_chunks(model, x[None], device, stem=stem)
+    return notes[0].numpy(), onsets[0].sigmoid().numpy(), cfg, threshold
+
+
+def add_instruments(x, events, predictions, cfg, frames):
+    """Append guitar and piano evidence in output MIDI coordinates, even on the -12 grid."""
+    if predictions is None or set(predictions) != set(INSTRUMENTS):
+        raise ValueError("Both guitar and piano predictions are required")
+    high = [e for e in events if e[2] >= FIRST]
+    if x.shape != (len(high), WIDTH):
+        raise ValueError("Mismatched bass proposals")
+    blocks = [x]
+    for stem in INSTRUMENTS:
+        notes, attacks, other, threshold = predictions[stem]
+        if (other.frame_seconds != cfg.frame_seconds or notes.shape != attacks.shape
+                or notes.ndim != 2 or notes.shape[0] != other.pitches
+                or abs(notes.shape[1]-frames) > 1 or not notes.shape[1]
+                or not 0 < threshold <= 1):
+            raise ValueError(f"Unaligned {stem} predictions")
+        # A one-sample resampling difference can straddle the last hop.
+        n = notes.shape[1]
+        radius = max(1, round(.05 / cfg.frame_seconds))
+        values = np.zeros((len(high), len(OFFSETS), 5), dtype=np.float32)
+        for j, (start, end, pitch) in enumerate(high):
+            left = min(round(start / cfg.frame_seconds), n-1)
+            right = min(round(end / cfg.frame_seconds), n)
+            for k, offset in enumerate(OFFSETS):
+                i = int(pitch)+offset-other.midi_min
+                if 0 <= i < other.pitches:
+                    p = notes[i, left:right]
+                    onset = attacks[i, max(0, left-radius):left+radius+1]
+                    # The availability flag distinguishes silence from out-of-range pitches.
+                    values[j, k] = (1., p.mean(), p.max(), (p >= threshold).mean(), onset.max())
+        if not np.isfinite(values).all():
+            raise ValueError("Invalid instrument probabilities")
+        blocks.append(torch.from_numpy(values).flatten(1))
+    return torch.cat(blocks, dim=1)
 
 
 def features(events, maps, note, attack, cfg):
@@ -53,11 +102,13 @@ def features(events, maps, note, attack, cfg):
 
 
 class Verifier(nn.Module):
-    def __init__(self):
+    def __init__(self, width=WIDTH):
         super().__init__()
-        self.register_buffer("center", torch.zeros(WIDTH))
-        self.register_buffer("scale", torch.ones(WIDTH))
-        self.net = nn.Sequential(nn.Linear(WIDTH, 32), nn.GELU(), nn.Dropout(.2),
+        if width not in (WIDTH, CONTEXT_WIDTH):
+            raise ValueError("Unexpected verifier width")
+        self.register_buffer("center", torch.zeros(width))
+        self.register_buffer("scale", torch.ones(width))
+        self.net = nn.Sequential(nn.Linear(width, 32), nn.GELU(), nn.Dropout(.2),
                                  nn.Linear(32, 12), nn.GELU(), nn.Linear(12, 1))
 
     def forward(self, x):
@@ -72,10 +123,13 @@ def filter_notes(events, scores, threshold):
 
 
 @torch.no_grad()
-def verify(events, maps, note, attack, cfg, payload):
-    if payload["version"] != VERSION or not 0 <= payload["threshold"] <= 1:
+def verify(events, maps, note, attack, cfg, payload, predictions=None):
+    if payload["version"] not in (VERSION, INSTRUMENT_VERSION) or not 0 <= payload["threshold"] <= 1:
         raise ValueError("Invalid bass verifier")
-    model = Verifier()
+    x = features(events, maps, note, attack, cfg)
+    if payload["version"] == INSTRUMENT_VERSION:
+        x = add_instruments(x, events, predictions, cfg, note.shape[1])
+    model = Verifier(x.size(1))
     model.load_state_dict(payload["state"])
-    scores = model.eval()(features(events, maps, note, attack, cfg)).sigmoid().tolist()
+    scores = model.eval()(x).sigmoid().tolist()
     return filter_notes(events, scores, payload["threshold"])

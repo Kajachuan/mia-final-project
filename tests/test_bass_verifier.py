@@ -107,8 +107,9 @@ def test_frozen_proposals_use_only_head(tmp_path, variant):
         pilot.attach(parent, tmp_path, -12, arm)
 
 
+@pytest.mark.parametrize("instruments", [False, True])
 @pytest.mark.parametrize("ok", [False, True])
-def test_end_to_end_selection_and_checkpoint(tmp_path, monkeypatch, ok):
+def test_end_to_end_selection_and_checkpoint(tmp_path, monkeypatch, ok, instruments):
     v = "shared_plain"
     base_model(tmp_path, v)
     parent = Frozen.load(tmp_path, v, torch.device("cpu"))
@@ -120,7 +121,12 @@ def test_end_to_end_selection_and_checkpoint(tmp_path, monkeypatch, ok):
     val = {"val_Track99": dict(song="val_Track99", high=1)}
     for split, rows in [("train", tr), ("val", val)]:
         for root in [tmp_path, proposals]:
-            write_json(root/f"{split}.json", dict(tracks=rows))
+            write_json(root/f"{split}.json", dict(tracks=rows, instrument_maps=list(pilot.INSTRUMENTS)))
+        if instruments:
+            for key in rows:
+                for name in pilot.INSTRUMENTS:
+                    shape = (10, parent.cfg(name).pitches, 60)
+                    np.save(tmp_path/f"{key}_{name}.npy", np.zeros(shape, np.float16))
     groups = {k:list(val) for k in ("main","stress","extended","controls","isolated")}
     monkeypatch.setattr(pilot, "check_plan", lambda *a: (tr, groups))
     monkeypatch.setattr(pilot, "audit", lambda clips,*a: dict(contexts={}, overlapping_tags={},
@@ -141,17 +147,23 @@ def test_end_to_end_selection_and_checkpoint(tmp_path, monkeypatch, ok):
         for k in keys:
             ref = [high] if k in val or tr[k]["high"] else []
             events = [high, extra] if k in tr else [high if ok else extra]
-            result[k] = pilot.Clip(events, ref, ref, torch.ones(len(events), 52))
+            result[k] = pilot.Clip(events, ref, ref, torch.ones(len(events), 52), 60)
         return result
     monkeypatch.setattr(pilot, "predict", predict)
     monkeypatch.setattr(pilot, "calibrate", lambda *a: (0., []))
-    pilot.run(tmp_path, proposals, tmp_path, tmp_path, tmp_path, v)
+    pilot.run(tmp_path, proposals, tmp_path, tmp_path, tmp_path, v, instruments=instruments)
     report = read_json(tmp_path/f"{v}.json")
     assert report["complete"] and report["test"] is None
     assert (report["selected"] == "verified") == ok
+    if instruments:
+        assert set(report["without_instruments"]) == set(groups)
+        assert report["control_fit"]["negatives"] == report["fit"]["negatives"]
+        assert report["verifier_version"] == pilot.INSTRUMENT_VERSION
     for folder in ("candidate", "selected"):
         path = tmp_path/folder/f"{v}.pt"
         saved, model = load_model(str(path), path.stat().st_mtime_ns, "cpu")
         assert ("bass_verifier" in saved) == (folder == "candidate" or ok)
         if "bass_verifier" in saved:
-            Verifier().load_state_dict(saved["bass_verifier"]["state"])
+            assert saved["bass_verifier"]["version"] == report["verifier_version"]
+            Verifier(pilot.CONTEXT_WIDTH if instruments else 52).load_state_dict(
+                saved["bass_verifier"]["state"])

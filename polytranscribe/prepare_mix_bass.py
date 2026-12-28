@@ -11,10 +11,11 @@ import torch
 import yaml
 from demucs.pretrained import get_model
 
+from .bass_verifier import INSTRUMENTS
 from .data import frame_targets
 from .diagnose_full import VARIANTS, inputs, read_json, write_json
 from .eval_slakh import audio_file
-from .features import FEATURE_VERSION, bass_views
+from .features import FEATURE_VERSION, bass_views, pitch_features
 from .prepare_bass_pilot import audit_sources, clipped, train_keys
 from .prepare_mixtures import clip_events, estimated_audio, excerpt_bounds, instrumental_events
 from .separate import MODEL, separate_waveform
@@ -159,7 +160,7 @@ def views(bass, mix, cfg, device, original=None):
     return result
 
 
-def prepare_one(directory, cache, work, separator, device, row):
+def prepare_one(directory, cache, work, separator, device, row, *, instruments=False):
     name, group, song, pos = row
     cfg = config_for_stem("bass")
     track = directory / song.split("_")[1]
@@ -190,8 +191,15 @@ def prepare_one(directory, cache, work, separator, device, row):
             raise ValueError(f"Historical labels differ in {song}")
         arrays["original"] = labels
     mix = estimated_audio(torch.from_numpy(audio.T.copy()), rate, cfg.sample_rate)
-    estimate = separate_waveform(separator, audio, rate, device)["bass"]
-    bass = estimated_audio(estimate, separator.samplerate, cfg.sample_rate)
+    if instruments:
+        sources = separate_waveform(separator, audio, rate, device, refine_instruments=True)
+        for stem in INSTRUMENTS:
+            other = config_for_stem(stem)
+            signal = estimated_audio(sources[stem], separator.samplerate, other.sample_rate)
+            np.save(work / f"{name}_{stem}.npy", pitch_features(signal, other, device))
+    else:
+        sources = separate_waveform(separator, audio, rate, device)
+    bass = estimated_audio(sources["bass"], separator.samplerate, cfg.sample_rate)
     x = views(bass, mix, cfg, device, native)
     np.save(work / f"{name}.npy", x)
     if name.startswith("train_"):
@@ -208,7 +216,7 @@ def prepare_one(directory, cache, work, separator, device, row):
                 high=len(groups), mono=groups.count("mono"), poly=groups.count("poly"))
 
 
-def prepare(previous, slakh, work, output, split):
+def prepare(previous, slakh, work, output, split, instruments=False):
     directory, plan = schedule(previous, slakh, split)
     work.mkdir(exist_ok=True, parents=True)
     output.mkdir(exist_ok=True, parents=True)
@@ -218,7 +226,7 @@ def prepare(previous, slakh, work, output, split):
     rows = {}
     for i, item in enumerate(plan, 1):
         rows[item[0]] = prepare_one(directory, previous / "mixed_cache/bass", work,
-                                    separator, device, item)
+                                    separator, device, item, instruments=instruments)
         if i == 1 or i % 25 == 0:
             print("Mix features", split, i, "/", len(plan), flush=True)
     groups = {row["group"] for row in rows.values()}
@@ -229,7 +237,8 @@ def prepare(previous, slakh, work, output, split):
                               **{k: sum(r[k] for r in members) for k in ("high", "mono", "poly")})
     print("Mix data", split, summary, flush=True)
     write_json(output / f"{split}.json", dict(split=split, source_version=SOURCE, test=None,
-               feature_version=FEATURE_VERSION, tracks=rows, summary=summary))
+               feature_version=FEATURE_VERSION, tracks=rows, summary=summary,
+               instrument_maps=list(INSTRUMENTS) if instruments else []))
 
 
 if __name__ == "__main__":
@@ -237,4 +246,5 @@ if __name__ == "__main__":
     for key in ("previous", "slakh", "work", "output"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--split", choices=tuple(LIMITS), required=True)
+    parser.add_argument("--instruments", action="store_true")
     prepare(**vars(parser.parse_args()))

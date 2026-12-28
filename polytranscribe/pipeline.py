@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 
+from .bass_verifier import INSTRUMENTS, INSTRUMENT_VERSION
 from .infer import midi_events, transcribe_stem, write_multitrack_midi
 from .separate import MODEL, separate
 from .stems import TARGET_STEMS
@@ -58,12 +59,22 @@ def transcribe_mix(audio: Path, models_root: Path, output_dir: Path, *,
     alternate = stems.pop("bass_rescue") if rescue_bass else None
     note_counts = {}
     estimated = {}
-    for stem in TARGET_STEMS:
+    # For verifier v2, reuse both original predictions for this song and checkpoint.
+    order = TARGET_STEMS
+    predictions = None
+    if shared:
+        verifier = torch.load(models["bass"], map_location="cpu", weights_only=True).get("bass_verifier")
+        if verifier and verifier["version"] == INSTRUMENT_VERSION:
+            predictions = {}
+            order = tuple(s for s in TARGET_STEMS if s != "bass") + ("bass",)
+    for stem in order:
         midi_path = output_dir / f"{stem}.mid"
         if stem != "drums" and shared:
             extra = {"high_bass": True} if high_bass and stem == "bass" else {}
             if alternate is not None and stem == "bass":
                 extra["rescue_audio"] = alternate
+            if predictions is not None and stem in (*INSTRUMENTS, "bass"):
+                extra["instrument_predictions"] = predictions
             note_counts[stem] = transcribe_stem(stems[stem], models[stem], midi_path, stem,
                                                mixture=audio if stem in ("vocals", "bass") else None,
                                                **extra)
