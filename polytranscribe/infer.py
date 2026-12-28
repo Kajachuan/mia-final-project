@@ -11,6 +11,7 @@ import soundfile as sf
 import torch
 
 from .config import Config
+from .bass_verifier import verify
 from .features import FEATURE_VERSION, bass_views, drum_features, load_audio, pitch_features
 from .metrics import decode_drums, decode_notes, paper_voicing_gate
 from .model import (MixBassAdapter, UpperBassAdapter, build_transcriber, predict_in_chunks,
@@ -29,6 +30,8 @@ def load_model(checkpoint_path: str, modified_ns: int, device_name: str):
     model = build_transcriber(saved.get("task", "pitched"), saved["variant"], cfg.pitches).to(device)
     if saved.get("stem") == "shared":
         model.pitch_offsets = {s: c["midi_min"] for s, c in saved["configs"].items()}
+    if "bass_verifier" in saved and saved.get("bass_adapter") != MixBassAdapter.VERSION:
+        raise ValueError("A bass verifier requires a mixture adapter")
     if "bass_adapter" in saved:
         adapters = {a.VERSION: a for a in (UpperBassAdapter, MixBassAdapter)}
         kind = adapters.get(saved["bass_adapter"])
@@ -199,8 +202,10 @@ def transcribe_stem(audio_path: Path, checkpoint: Path, midi_path: Path,
         if task == "drums":
             events = decode_drums(note_prob, cfg, threshold=threshold)
         elif mixed:
-            events = decode_mix_bass(note_prob, onset[0].sigmoid().numpy(), cfg, threshold,
-                                     decoder, saved["upper_threshold"])
+            attacks = onset[0].sigmoid().numpy()
+            events = decode_mix_bass(note_prob, attacks, cfg, threshold, decoder, saved["upper_threshold"])
+            if "bass_verifier" in saved:
+                events = verify(events, x[0].numpy(), note_prob, attacks, cfg, saved["bass_verifier"])
         else:
             events = decode_notes(note_prob, onset[0].sigmoid().cpu().numpy(),
                                   cfg, threshold=threshold, **decoder)
