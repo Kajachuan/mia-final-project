@@ -36,6 +36,14 @@ En los informes de los modelos compartidos, `validation.vocals.note` incluye los
 
 Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggle/piloto_cinco_pistas.ipynb). Usa 20 piezas, 40 voces y una época. Evalúa solo en validación y reserva la prueba para la corrida definitiva. El [informe de revisión](docs/Revision_entrenamiento.md) detalla las pruebas locales y los cambios en las etiquetas y las particiones. Generá cachés nuevas y usá estados de entrenamiento del formato 3 para reanudar.
 
+### Cuarto piloto de bajo agudo con predicciones de guitarra y piano
+
+Importá [piloto_bajo_instrumentos.ipynb](kaggle/piloto_bajo_instrumentos.ipynb) en Kaggle con GPU e Internet y las mismas tres entradas del tercer piloto. Las variantes sin compuerta y con compuerta parten de los checkpoints originales de las épocas 9 y 12. El adaptador congelado de −12 semitonos del segundo piloto propone las notas. El verificador del tercer piloto se vuelve a entrenar como control sobre las mismas propuestas y canciones. Ambos verificadores calibran sus umbrales por separado.
+
+El nuevo verificador usa probabilidades de nota y ataque de guitarra y piano estimadas por el modelo congelado de cada variante. Para cada propuesta de bajo desde MIDI 68, mide la actividad a esa altura y una octava por debajo. Un indicador distingue las alturas fuera de rango del silencio. Los datos provienen de las estimaciones de Demucs con el refinamiento de guitarra y piano. Las etiquetas de estos instrumentos solo se consultan en la auditoría posterior a la predicción.
+
+La salida `bass_instruments/` contiene `baseline` (original), `proposed` (propuestas), `without_instruments` (control) y `verified` (nuevo filtro) en cada informe. Se conserva el criterio de selección del tercer piloto y la prueba sigue reservada. La transcripción de cinco pistas reutiliza las dos predicciones de la canción. Para ejecutar el candidato con `polytranscribe.infer --stem bass`, incluí la mezcla con `--mixture` y los dos audios separados y alineados con `--guitar` y `--piano`.
+
 ### Tercer piloto de bajo agudo con verificación por nota
 
 Importá [piloto_bajo_verificador.ipynb](kaggle/piloto_bajo_verificador.ipynb) en Kaggle con GPU e Internet. Adjuntá [Slakh2100](https://www.kaggle.com/datasets/alonhaviv/slakh2100), [los modelos originales](https://www.kaggle.com/code/kajachuan/mia-slakh-reanudacion-731/output?scriptVersionId=388183090) y [las propuestas del segundo piloto](https://www.kaggle.com/code/kajachuan/mia-bajo-agudo-piloto-2-mezcla/output?scriptVersionId=389077358). Las dos variantes cargan sus pesos originales de las épocas 9 y 12. Se compara cada tensor compartido y solo se importa del piloto anterior el adaptador congelado. Con dos GPU se procesa una variante por GPU.
