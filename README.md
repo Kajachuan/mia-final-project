@@ -36,6 +36,10 @@ En los informes de los modelos compartidos, `validation.vocals.note` incluye los
 
 Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggle/piloto_cinco_pistas.ipynb). Usa 20 piezas, 40 voces y una época. Evalúa solo en validación y reserva la prueba para la corrida definitiva. El [informe de revisión](docs/Revision_entrenamiento.md) detalla las pruebas locales y los cambios en las etiquetas y las particiones. Generá cachés nuevas y usá estados de entrenamiento del formato 3 para reanudar.
 
+### Segundo piloto de guitarra y piano
+
+El [piloto del verificador](kaggle/piloto_verificador_conjunto.ipynb) compara los umbrales originales, la recalibración y dos verificadores de ataques con y sin energía relativa. Usa dos T4 y conserva el detector estándar y los predictores de finalización congelados. Consultá las [entradas, criterios y salidas](docs/piloto_verificador_conjunto.md) antes de interpretar los resultados.
+
 ### Auditoría conjunta de guitarra y piano
 
 En Kaggle importá [auditoria_guitarra_piano.ipynb](kaggle/auditoria_guitarra_piano.ipynb) con Internet, Slakh2100 y la salida original de la reanudación 731 (388183090). Con dos T4 se distribuyen 135 canciones a cada GPU. Con una se procesa el mismo panel completo. Cada proceso evalúa las variantes sin compuerta (época 9) y con compuerta (12), congeladas, con sus umbrales originales. Solo usa los 270 fragmentos de validación. No modifica etiquetas, pesos ni particiones.
