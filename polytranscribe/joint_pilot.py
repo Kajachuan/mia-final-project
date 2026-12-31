@@ -78,6 +78,12 @@ def training_targets(previous, key, track, meta, refs, start, frames, rate, n, d
 def extract(parent, separator, audio, rate, device):
     """Inference inputs come exclusively from the mixture."""
     estimates = separate_waveform(separator, audio, rate, device, refine_instruments=True)
+    return from_estimates(parent, estimates, separator.samplerate, audio, rate, device)
+
+
+@torch.no_grad()
+def from_estimates(parent, estimates, estimate_rate, audio, rate, device):
+    """Reuse the same unnormalized separation for detector and verifier."""
     raw, frozen, priors = {}, {}, {}
     for s in STEMS:
         cfg = parent.cfg(s)
@@ -85,7 +91,7 @@ def extract(parent, separator, audio, rate, device):
         if any(getattr(cfg, field) != getattr(expected, field) for field in
                ("midi_min", "midi_max", "sample_rate", "n_fft", "n_mels", "hop_length")):
             raise ValueError("Unexpected frozen feature grid")
-        x = features(estimates[s], separator.samplerate, cfg, device)
+        x = features(estimates[s], estimate_rate, cfg, device)
         raw[s] = x[0].numpy()
         events, level, attack = parent.predict(s, x)
         frozen[s], priors[s] = events, (level, attack)
