@@ -36,13 +36,17 @@ En los informes de los modelos compartidos, `validation.vocals.note` incluye los
 
 Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggle/piloto_cinco_pistas.ipynb). Usa 20 piezas, 40 voces y una época. Evalúa solo en validación y reserva la prueba para la corrida definitiva. El [informe de revisión](docs/Revision_entrenamiento.md) detalla las pruebas locales y los cambios en las etiquetas y las particiones. Generá cachés nuevas y usá estados de entrenamiento del formato 3 para reanudar.
 
-### Segundo piloto de guitarra y piano
+### Pilotos de verificación y duración de guitarra y piano
 
 El [piloto del verificador](kaggle/piloto_verificador_conjunto.ipynb) compara los umbrales originales, la recalibración y dos verificadores de ataques con y sin energía relativa. Usa dos T4 y conserva el detector estándar y los predictores de finalización congelados. Consultá las [entradas, criterios y salidas](docs/piloto_verificador_conjunto.md) antes de interpretar los resultados.
 
 El [tercer piloto de guitarra y piano](kaggle/piloto_unisonos.ipynb) reutiliza los dos verificadores
 congelados. Exige evidencia explícita de unísono, protege los ataques repetidos y calibra las decisiones
 en desarrollo con límites de duplicación e inactividad. Consultá las [entradas y controles](docs/piloto_unisonos.md).
+
+El [cuarto piloto de guitarra y piano](kaggle/piloto_duracion_conjunta.ipynb) compara el acuerdo entre
+verificadores, las rearticulaciones y la duración de notas largas con los pesos actuales congelados.
+Consultá las [entradas y controles](docs/piloto_duracion_conjunta.md).
 
 ### Auditoría conjunta de guitarra y piano
 
