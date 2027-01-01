@@ -25,15 +25,18 @@ def metrics(panel, opposite):
     return result
 
 
-def finish(work, output, joint):
+def finish(work, output, joint, *, arms=ARMS, history=None, selection=None, extra_fields=()):
     meta = read_json(output/"plan.json")
     keys = meta["songs"]["validation"]
     if (len(keys) != 270 or len(set(keys)) != 270 or meta["test"] is not None
             or meta["detector_run"] != RUN):
         raise ValueError("Expected complete validation split")
+    if history is None:
+        history = {"joint": "joint_offset"}
     with (joint/"tracks.csv").open(encoding="utf-8-sig", newline="") as f:
-        old = {(r["track"], r["stem"]): r for r in csv.DictReader(f) if r["arm"] == "joint_offset"}
-    panels = {(s, name): [] for s in STEMS for name in ARMS}
+        old = {(r["track"], r["stem"], r["arm"]): r for r in csv.DictReader(f)
+               if r["arm"] in history.values()}
+    panels = {(s, name): [] for s in STEMS for name in arms}
     differences, flat, strata = [], [], []
     candidates = {}
     for key in keys:
@@ -44,29 +47,30 @@ def finish(work, output, joint):
             candidates.update({key+"_"+k: data[k] for k in data.files})
         for r in rows:
             s, name = r["stem"], r["arm"]
-            base = old[key, s]
+            base = old[key, s, history.get(name, history["joint"])]
             count = int(base["notes_tp"])+int(base["notes_fn"])
             if (r["track"] != key or any(r[m]["tp"]+r[m]["fn"] != count for m in TASKS)
                     or r["notes"]["tp"]+r["notes"]["fp"] != r["onsets"]["tp"]+r["onsets"]["fp"]):
                 raise ValueError("Unpaired references or events")
             panels[s, name].append(dict(r, transitions={}))
             line = {k: r[k] for k in ("track", "stem", "arm", "outside", "silent_seconds", "silent_attacks")}
+            line.update({k: r[k] for k in extra_fields})
             for task in TASKS:
                 values = {task+"_"+k: v for k, v in r[task].items()}
                 values.update({"false_"+task+"_"+k: r["false_"+task].get(k, 0) for k in FP_TYPES})
-                if name == "joint":
-                    for k, v in values.items():
-                        if v != int(base[k]):
-                            differences.append(dict(track=key, stem=s, metric=k, current=v, old=int(base[k])))
                 line.update(values)
             for tag in ("unison", "attack_chord_3plus", "repeat"):
                 for field in ("onset", "notes"):
                     line[tag+"_"+field] = r["strata"].get(tag, {}).get(field, 0)
+            if name in history:
+                for k, v in line.items():
+                    if k in base and k not in ("track", "arm", "stem") and v != int(base[k]):
+                        differences.append(dict(track=key, stem=s, arm=name, metric=k, current=v, old=int(base[k])))
             flat.append(line)
     results = {}
     for s, other in zip(STEMS, STEMS[::-1]):
         scores = {}
-        for name in ARMS:
+        for name in arms:
             summary = metrics(panels[s, name], panels[other, name])
             scores[name] = summary
             for tag, stats in summary["strata"].items():
@@ -75,15 +79,17 @@ def finish(work, output, joint):
                   "duplicates/100", summary["duplicate_per_100"], "silent FP/min", summary["silent_fp_min"],
                   "negative FP", summary["negative_fp"], "unison recall",
                   summary["strata"].get("unison", {}).get("onset_recall"), flush=True)
-        pairs = [(a, b) for i, a in enumerate(ARMS) for b in ARMS[:i]]
+        pairs = [(a, b) for i, a in enumerate(arms) for b in arms[:i]]
         comparisons = {a+"_vs_"+b: {m: contrast(panels[s, a], panels[s, b], m) for m in TASKS}
                        for a, b in pairs}
         results[s] = dict(arms=scores, comparisons=comparisons)
-    gates = {name: read_json(output/(name+"_grid.json"))["selected"][name]["feasible"]
-             for name in VARIANTS}
+    if selection is None:
+        selection = dict(cuts=frozen_cuts(output), development_feasible={
+            name: read_json(output/(name+"_grid.json"))["selected"][name]["feasible"]
+            for name in VARIANTS})
     report = dict(complete=True, revision=meta["revision"], detector_run=RUN, clips=len(keys),
-                  reproduced=not differences, differences=differences, cuts=frozen_cuts(output),
-                  development_feasible=gates, instruments=results, bootstrap_draws=5000, test=None)
+                  reproduced=not differences, differences=differences, **selection,
+                  instruments=results, bootstrap_draws=5000, test=None)
     write_table(output/"tracks.csv", flat)
     write_table(output/"strata.csv", strata)
     np.savez_compressed(output/"scores.npz", **candidates)

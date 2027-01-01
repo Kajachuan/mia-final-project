@@ -151,17 +151,23 @@ def frozen_cuts(output):
 
 
 @torch.no_grad()
-def process(previous, offsets, joint, slakh, work, output, plan, device, shard, validation):
-    if validation:
+def process(previous, offsets, joint, slakh, work, output, plan, device, shard, validation,
+            *, predictor=None, development_only=False, annotate=None):
+    if validation and predictor is None:
         cuts = frozen_cuts(output)
         models = {n: restore(output, n, device, plan) for n in VARIANTS}
         heads = {s: offset_head(offsets, s, device)[0] for s in STEMS}
+
+        def predictor(clip, settings):
+            events, scores = infer(clip, models, heads, settings, cuts)
+            return events, {k: scores[k] for k in ("joint", *VARIANTS)}
     parent = Frozen.load(previous, PARENT, device)
     if parent.saved["epoch"] != EPOCH or "bass_adapter" in parent.saved:
         raise ValueError("Expected original Slakh checkpoint")
     model, settings = restore_detector(joint, "joint", device)
     separator = get_model(MODEL).eval()
-    keys = plan["validation"] if validation else plan["fit"]+plan["development"]
+    train_keys = plan["development"] if development_only else plan["fit"]+plan["development"]
+    keys = plan["validation"] if validation else train_keys
     part, prefix = ("validation", "val") if validation else ("train", "train")
     keys = keys[shard::2]
     work.mkdir(parents=True, exist_ok=True)
@@ -172,7 +178,7 @@ def process(previous, offsets, joint, slakh, work, output, plan, device, shard, 
         audio, rate, start = read_excerpt(audio_file(track/"mix"), 20., key)
         clip = detect(key, audio, rate, device, parent, separator, model)
         if validation:
-            outputs, scores = infer(clip, models, heads, settings, cuts)
+            outputs, scores = predictor(clip, settings)
         meta = yaml.safe_load((track/"metadata.yaml").read_text(encoding="utf-8"))
         refs, outside = {}, {}
         seconds = clip.info["seconds"]
@@ -182,10 +188,11 @@ def process(previous, offsets, joint, slakh, work, output, plan, device, shard, 
         if validation:
             pedal = pedal_releases(track, meta, start, seconds)
             rows = validate(clip, outputs, refs, outside, pedal)
+            if annotate is not None:
+                annotate(rows, outputs, refs)
             write_json(work/(key+".json"), rows)
             # Anonymous per-candidate scores for post-hoc diagnostics, never used to choose cuts.
-            np.savez_compressed(work/(key+"_scores.npz"), target=clip.proposal.targets(refs),
-                                **{k: scores[k] for k in ("joint", *VARIANTS)})
+            np.savez_compressed(work/(key+"_scores.npz"), target=clip.proposal.targets(refs), **scores)
         else:
             clip.info["outside"] = outside
             cache(work, key, clip, refs, key in plan["development"])
