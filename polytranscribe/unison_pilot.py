@@ -97,11 +97,11 @@ def annotate(rows, outputs, refs):
                            start_hits=sum(r[i][0] == 0 for i in hits))
 
 
-def validation_metrics(report, output):
+def validation_metrics(report, output, arms=ARMS):
     with (output/"tracks.csv").open(encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
     metrics = {}
-    for name in ARMS:
+    for name in arms:
         panel = [r for r in rows if r["arm"] == name and r["stem"] == "guitar"]
         shared = sum(int(r["paired_hits"]) for r in panel)/sum(int(r["paired_refs"]) for r in panel)
         metrics[name] = {}

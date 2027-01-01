@@ -25,17 +25,22 @@ def metrics(panel, opposite):
     return result
 
 
-def finish(work, output, joint, *, arms=ARMS, history=None, selection=None, extra_fields=()):
+def finish(work, output, joint, *, arms=ARMS, history=None, selection=None, extra_fields=(),
+           transfer=False):
     meta = read_json(output/"plan.json")
-    keys = meta["songs"]["validation"]
-    if (len(keys) != 270 or len(set(keys)) != 270 or meta["test"] is not None
+    panel_name, size = ("transfer", 80) if transfer else ("validation", 270)
+    keys = meta["songs"][panel_name]
+    if (len(keys) != size or len(set(keys)) != size or meta["test"] is not None
             or meta["detector_run"] != RUN):
-        raise ValueError("Expected complete validation split")
-    if history is None:
-        history = {"joint": "joint_offset"}
-    with (joint/"tracks.csv").open(encoding="utf-8-sig", newline="") as f:
-        old = {(r["track"], r["stem"], r["arm"]): r for r in csv.DictReader(f)
-               if r["arm"] in history.values()}
+        raise ValueError("Expected complete evaluation split")
+    if transfer:
+        history = {}
+    else:
+        if history is None:
+            history = {"joint": "joint_offset"}
+        with (joint/"tracks.csv").open(encoding="utf-8-sig", newline="") as f:
+            old = {(r["track"], r["stem"], r["arm"]): r for r in csv.DictReader(f)
+                   if r["arm"] in history.values()}
     panels = {(s, name): [] for s in STEMS for name in arms}
     differences, flat, strata = [], [], []
     candidates = {}
@@ -45,10 +50,14 @@ def finish(work, output, joint, *, arms=ARMS, history=None, selection=None, extr
             raise ValueError("Incomplete evaluation")
         with np.load(work/(key+"_scores.npz"), allow_pickle=False) as data:
             candidates.update({key+"_"+k: data[k] for k in data.files})
+        controls = {r["stem"]: r["notes"] for r in rows if r["arm"] == "joint"}
         for r in rows:
             s, name = r["stem"], r["arm"]
-            base = old[key, s, history.get(name, history["joint"])]
-            count = int(base["notes_tp"])+int(base["notes_fn"])
+            if transfer:
+                count = controls[s]["tp"]+controls[s]["fn"]
+            else:
+                base = old[key, s, history.get(name, history["joint"])]
+                count = int(base["notes_tp"])+int(base["notes_fn"])
             if (r["track"] != key or any(r[m]["tp"]+r[m]["fn"] != count for m in TASKS)
                     or r["notes"]["tp"]+r["notes"]["fp"] != r["onsets"]["tp"]+r["onsets"]["fp"]):
                 raise ValueError("Unpaired references or events")
@@ -88,7 +97,7 @@ def finish(work, output, joint, *, arms=ARMS, history=None, selection=None, extr
             name: read_json(output/(name+"_grid.json"))["selected"][name]["feasible"]
             for name in VARIANTS})
     report = dict(complete=True, revision=meta["revision"], detector_run=RUN, clips=len(keys),
-                  reproduced=not differences, differences=differences, **selection,
+                  reproduced=None if transfer else not differences, differences=differences, **selection,
                   instruments=results, bootstrap_draws=5000, test=None)
     write_table(output/"tracks.csv", flat)
     write_table(output/"strata.csv", strata)

@@ -152,7 +152,9 @@ def frozen_cuts(output):
 
 @torch.no_grad()
 def process(previous, offsets, joint, slakh, work, output, plan, device, shard, validation,
-            *, predictor=None, development_only=False, annotate=None):
+            *, predictor=None, development_only=False, annotate=None, transfer=False):
+    if transfer and (not validation or predictor is None):
+        raise ValueError("Transfer requires a frozen predictor")
     if validation and predictor is None:
         cuts = frozen_cuts(output)
         models = {n: restore(output, n, device, plan) for n in VARIANTS}
@@ -169,6 +171,11 @@ def process(previous, offsets, joint, slakh, work, output, plan, device, shard, 
     train_keys = plan["development"] if development_only else plan["fit"]+plan["development"]
     keys = plan["validation"] if validation else train_keys
     part, prefix = ("validation", "val") if validation else ("train", "train")
+    if transfer:
+        keys = plan["transfer"]
+        if set(keys).intersection(plan["fit"]+plan["development"]):
+            raise ValueError("Overlapping transfer songs")
+        part, prefix = "train", "train"
     keys = keys[shard::2]
     work.mkdir(parents=True, exist_ok=True)
     for idx, key in enumerate(keys, 1):
@@ -197,7 +204,8 @@ def process(previous, offsets, joint, slakh, work, output, plan, device, shard, 
             clip.info["outside"] = outside
             cache(work, key, clip, refs, key in plan["development"])
         if idx == 1 or idx % 10 == 0 or idx == len(keys):
-            print("GPU", shard, part, idx, "/", len(keys), key, len(clip.features), "candidates", flush=True)
+            print("GPU", shard, "transfer" if transfer else part, idx, "/", len(keys),
+                  key, len(clip.features), "candidates", flush=True)
 
 
 def main():
