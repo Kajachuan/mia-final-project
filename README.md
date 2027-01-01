@@ -40,6 +40,10 @@ Para comprobar el flujo por primera vez, abrí el [piloto de cinco pistas](kaggl
 
 El [piloto del verificador](kaggle/piloto_verificador_conjunto.ipynb) compara los umbrales originales, la recalibración y dos verificadores de ataques con y sin energía relativa. Usa dos T4 y conserva el detector estándar y los predictores de finalización congelados. Consultá las [entradas, criterios y salidas](docs/piloto_verificador_conjunto.md) antes de interpretar los resultados.
 
+El [tercer piloto de guitarra y piano](kaggle/piloto_unisonos.ipynb) reutiliza los dos verificadores
+congelados. Exige evidencia explícita de unísono, protege los ataques repetidos y calibra las decisiones
+en desarrollo con límites de duplicación e inactividad. Consultá las [entradas y controles](docs/piloto_unisonos.md).
+
 ### Auditoría conjunta de guitarra y piano
 
 En Kaggle importá [auditoria_guitarra_piano.ipynb](kaggle/auditoria_guitarra_piano.ipynb) con Internet, Slakh2100 y la salida original de la reanudación 731 (388183090). Con dos T4 se distribuyen 135 canciones a cada GPU. Con una se procesa el mismo panel completo. Cada proceso evalúa las variantes sin compuerta (época 9) y con compuerta (12), congeladas, con sus umbrales originales. Solo usa los 270 fragmentos de validación. No modifica etiquetas, pesos ni particiones.
